@@ -1,4 +1,4 @@
-// MoneyLine v1.3.1 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
+// MoneyLine v1.3.2 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
 (function () {
   'use strict';
   const KEY = 'moneyline.demo.v1';
@@ -62,7 +62,7 @@
     if (!THEMES[t]) t = 'crepe';
     document.documentElement.setAttribute('data-theme', t);
     const mc = document.querySelector('meta[name=theme-color]'); if (mc) mc.content = THEMES[t].bg;
-    document.querySelectorAll('link[rel*=icon]').forEach(l => { l.href = 'icons/logo-' + (THEMES[t].logo || t) + '.svg'; });
+    document.querySelectorAll('link[rel~="icon"]').forEach(l => { l.href = 'icons/logo-ml.svg'; });
   }
   const qTheme = params.get('theme');
   applyTheme(qTheme || savedTheme() || state.settings.theme || 'crepe');
@@ -414,7 +414,7 @@
       </section>
       <section class="card" data-testid="theme-settings">
         <h2>Theme <span class="hint">Crepe &amp; Timber is the default</span></h2>
-        <div class="themes">${Object.values(THEMES).map(th => `<button class="theme ${document.documentElement.getAttribute('data-theme') === th.id ? 'on' : ''}" data-act="theme" data-theme-id="${th.id}"><img src="icons/logo-${th.logo || th.id}.svg" alt="${th.name} logo"><div>${th.name}</div><div class="sw"><i style="background:${th.bg};border:1px solid #8a7d6a"></i><i style="background:${th.primary}"></i><i style="background:${th.accent}"></i></div></button>`).join('')}</div>
+        <div class="themes">${Object.values(THEMES).map(th => `<button class="theme ${document.documentElement.getAttribute('data-theme') === th.id ? 'on' : ''}" data-act="theme" data-theme-id="${th.id}"><img src="icons/logo-ml.svg" alt="${th.name} logo"><div>${th.name}</div><div class="sw"><i style="background:${th.bg};border:1px solid #8a7d6a"></i><i style="background:${th.primary}"></i><i style="background:${th.accent}"></i></div></button>`).join('')}</div>
       </section>
       <section class="card">
         <h2>Merchant Rules <span class="hint">${state.rules.filter(r => !r.deleted).length}</span></h2>
@@ -431,7 +431,7 @@
         <div class="tx"><div class="ico">🔒</div><div class="grow"><div class="m">Bank sync: owned by Buffett</div><div class="s">Read-only Finance connector → MoneyLine's moneyline_* tables in your household.</div></div></div>
         ${cloudReady ? `<div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-act="signin">Sign in to shared budget</button>${forceDemo && authUser ? '<a class="btn sec" href="./" style="text-decoration:none">Back to live</a>' : ''}</div>` : ''}`}
       </section>
-      ${live ? `<section class="card"><div class="note">MoneyLine v1.3.1 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.3.1 · demo data</div></section>`}`;
+      ${live ? `<section class="card"><div class="note">MoneyLine v1.3.2 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.3.2 · demo data</div></section>`}`;
   }
 
   // ------------------------------------------------------------------ shell
@@ -450,7 +450,7 @@
     const body = { home: renderHome, levels: renderLevels, activity: renderActivity, trends: renderTrends, settings: renderSettings }[tab] || renderHome;
     const qn = ML.reviewQueue(state).length;
     $('#app').innerHTML = `
-      <header class="top"><img class="logo" src="icons/logo-${theme}.svg" alt="MoneyLine logo"><div><h1>MoneyLine</h1><div class="sub">Jake & Ashley · ${ML.monthLabel(curMonth(), true)}</div></div><div class="spacer"></div>${syncBadge()}</header>
+      <header class="top"><img class="logo" src="icons/logo-ml.svg" alt="MoneyLine logo"><div><h1>MoneyLine</h1><div class="sub">Jake & Ashley · ${ML.monthLabel(curMonth(), true)}</div></div><div class="spacer"></div>${syncBadge()}</header>
       ${!live && tab === 'home' ? `<div class="demo-banner" data-testid="demo-banner">Demo / mock data only — not your real accounts.${cloudReady ? ' <a href="#" data-act="signin" style="color:var(--primary);font-weight:600">Sign in for your shared budget ›</a>' : ''}</div>` : ''}
       ${!live && !forceDemo && authMsg ? `<div class="demo-banner">${esc(authMsg)}</div>` : ''}
       ${live && tab === 'home' && !(state.settings.pay.amount > 0) ? '<div class="demo-banner" data-testid="setup-banner">Set up your budget: enter your steady paycheck in <a href="#" data-act="tab" data-tab="settings" style="color:var(--primary);font-weight:600">Settings</a> and add Level Goals.</div>' : ''}
@@ -688,6 +688,16 @@
   }
   render();
   boot();
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+    // If an older version was controlling this page, reload once when the new service worker takes over.
+    const hadController = !!navigator.serviceWorker.controller;
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || refreshing) return;
+      refreshing = true;
+      location.reload();
+    });
+    navigator.serviceWorker.register('sw.js').then(reg => reg.update()).catch(() => {});
+  }
   window.MoneyLine = { get state() { return state; }, render, get live() { return live; } };
 })();
