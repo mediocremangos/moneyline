@@ -147,6 +147,35 @@
       this.saveMeta();
     }
 
+    // v1.4.0 Rocket Money CSV import: writes straight from the browser to Supabase with the signed-in user's client.
+    // Accounts first (insert new rocketmoney:* accounts only, never touching existing account rows), then transactions
+    // in batches, upserting on (household_id, external_tx_id) with ONLY bank/import columns so user edits are kept.
+    async importRocketMoney(plan, onProgress) {
+      const I = globalThis.MLImport, hid = this.hid;
+      if (!hid) throw new Error('Not signed in to a household');
+      const acctRows = I.accountDbRows(plan, hid);
+      if (acctRows.length) {
+        const { error } = await this.client.from('moneyline_accounts').upsert(acctRows, { onConflict: 'household_id,external_acct_id', ignoreDuplicates: true });
+        if (error) throw error;
+      }
+      const { data: accts, error: aerr } = await this.client.from('moneyline_accounts').select('id, external_acct_id').eq('household_id', hid);
+      if (aerr) throw aerr;
+      const acctIdByExt = Object.fromEntries((accts || []).map(a => [a.external_acct_id, a.id]));
+      const rows = I.txDbRows(plan.txRows, hid, acctIdByExt, plan);
+      const missing = rows.filter(r => !r.account_id).length;
+      if (missing) throw new Error(missing + ' imported rows could not be linked to an account');
+      const batches = I.chunk(rows, I.BATCH_SIZE);
+      let done = 0;
+      if (onProgress) onProgress(0, rows.length);
+      for (const b of batches) {
+        const { error } = await this.client.from('moneyline_transactions').upsert(b, { onConflict: 'household_id,external_tx_id' });
+        if (error) throw error;
+        done += b.length;
+        if (onProgress) onProgress(done, rows.length);
+      }
+      return { imported: rows.length, batches: batches.length, accountsCreated: acctRows.length };
+    }
+
     schedulePush(state, onDone) {
       clearTimeout(this.timer);
       this.timer = setTimeout(async () => {

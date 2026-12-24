@@ -255,3 +255,18 @@ input:focus, select:focus { border-color:var(--primary); }
 .demo.live.err { color:var(--danger); border-color:var(--danger); }
 [data-theme="crepe"] .demo.live { color:#2f6f4c; border-color:#2f6f4c; }
 a.btn { display:inline-flex; align-items:center; }
+
+/* v1.4.0 Rocket Money CSV import */
+.imp-list { display:flex; flex-direction:column; gap:8px; }
+.imp-acct { display:flex; gap:10px; align-items:flex-start; padding:10px; border:1px solid var(--line); border-radius:12px; background:var(--surface); cursor:pointer; }
+.imp-acct.off { opacity:.55; }
+.imp-acct input[type=checkbox] { width:22px; height:22px; margin:2px 0 0; accent-color:var(--primary); flex:none; }
+.imp-acct .m { font-weight:650; }
+.imp-acct .c { color:var(--muted); font-weight:500; }
+.imp-acct .s { color:var(--muted); font-size:13px; margin-top:2px; }
+.imp-acct .grow { flex:1; min-width:0; }
+.imp-progress { margin-top:12px; }
+.imp-progress .bar, .bar.imp { height:8px; }
+.imp-progress .bar { height:8px; border-radius:99px; background:var(--surface2); overflow:hidden; margin-bottom:6px; }
+.imp-progress .bar i { display:block; height:100%; background:var(--primary); transition:width .15s; }
+.imp-summary { display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; margin-top:10px; }

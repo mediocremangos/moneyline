@@ -1,4 +1,4 @@
-// MoneyLine v1.3.4 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
+// MoneyLine v1.4.0 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
 (function () {
   'use strict';
   const KEY = 'moneyline.demo.v1';
@@ -388,6 +388,110 @@
       </section>`;
   }
 
+  // ------------------------------------------------------------------ ROCKET MONEY CSV IMPORT (v1.4.0)
+  // The CSV is read and parsed in the browser only; in live mode rows go straight from the browser to Supabase.
+  let imp = null; // { parsed, fileName, skipIgnored, selected, busy, progress, summary, error }
+  const fmtN = n => Number(n || 0).toLocaleString('en-US');
+  const typeLabel = t => ({ checking: 'Checking', savings: 'Savings', credit: 'Credit card', investment: 'Investment', loan: 'Loan', other: 'Other' }[t] || t);
+  const shortDate = d => { const [y, m, dd] = d.split('-').map(Number); return new Date(Date.UTC(y, m - 1, dd)).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }); };
+
+  function importSection() {
+    return `
+      <section class="card" data-testid="rm-import">
+        <h2>Import Rocket Money CSV <span class="hint">${live ? 'straight to your shared budget' : 'demo data (this device only)'}</span></h2>
+        <div class="note">Upload a Rocket Money transaction export. You'll see a preview of every account before anything is imported. Rows that overlap transactions already synced from your bank are skipped automatically, and re-uploading the same file won't create duplicates.${live ? '' : ' In demo mode the import stays in this browser.'} The file never leaves your device except to save into ${live ? 'your household budget' : 'demo data'}.</div>
+        <input type="file" id="rmCsvFile" accept=".csv,text/csv,text/plain,*/*" hidden data-testid="rm-file">
+        <div style="margin-top:10px"><button class="btn" data-act="rm-pick" data-testid="rm-pick">Choose CSV file</button></div>
+      </section>`;
+  }
+
+  const currentPlan = () => MLImport.buildPlan(imp.parsed, state, { skipIgnored: imp.skipIgnored, selected: imp.selected });
+
+  function renderImportSheet() {
+    if (!imp) return;
+    if (imp.summary) {
+      const s = imp.summary;
+      openSheet(`<h2>Import complete<button class="close" data-act="rm-cancel">✕</button></h2>
+        <div class="imp-summary" data-testid="rm-summary">
+          <div class="stat"><div class="k">Imported</div><div class="v" data-testid="rm-sum-imported">${fmtN(s.imported)}</div></div>
+          <div class="stat"><div class="k">Overlap skipped</div><div class="v" data-testid="rm-sum-overlap">${fmtN(s.overlapSkipped)}</div></div>
+          <div class="stat"><div class="k">Ignored skipped</div><div class="v" data-testid="rm-sum-ignored">${fmtN(s.ignoredSkipped)}</div></div>
+          <div class="stat"><div class="k">Accounts matched</div><div class="v" data-testid="rm-sum-matched">${fmtN(s.accountsMatched)}</div></div>
+          <div class="stat"><div class="k">Accounts created</div><div class="v" data-testid="rm-sum-created">${fmtN(s.accountsCreated)}</div></div>
+        </div>
+        ${s.updated ? `<div class="note" style="margin-top:8px">${fmtN(s.updated)} of the imported rows were already imported before and were refreshed (your categories and edits were kept).</div>` : ''}
+        <div class="note" style="margin-top:8px">${live ? 'Saved to your shared household budget.' : 'Saved to demo data on this device.'}</div>
+        <div style="margin-top:14px"><button class="btn" data-act="rm-cancel" data-testid="rm-done">Done</button></div>`, 'rm-import');
+      return;
+    }
+    const plan = currentPlan();
+    const t = plan.totals;
+    const rows = plan.accounts.map(a => `
+      <label class="imp-acct ${a.selected ? '' : 'off'}" data-testid="rm-acct" data-key="${esc(a.key)}">
+        <input type="checkbox" data-rm-acct="${esc(a.key)}" ${a.selected ? 'checked' : ''} ${imp.busy ? 'disabled' : ''} aria-label="Import ${esc(a.name)}">
+        <div class="grow">
+          <div class="m">${esc(a.name)}${a.mask ? ' <span class="c">••' + esc(a.mask) + '</span>' : ''}</div>
+          <div class="s">${esc(typeLabel(a.type))}${a.institution ? ' · ' + esc(a.institution) : ''}</div>
+          <div class="s">${a.matched ? `<span class="badge on" data-testid="rm-match">Matched: ${esc(a.matchedName)}</span>` : '<span class="badge" data-testid="rm-new">New account</span>'}${a.matched && a.cutoff ? ` <span data-testid="rm-cutoff">Live history starts ${esc(shortDate(a.cutoff))} — CSV rows on/after skipped</span>` : ''}</div>
+          <div class="s num" data-testid="rm-counts">${fmtN(a.toImport)} to import · ${fmtN(a.overlapSkipped)} overlap skipped${a.ignoredSkipped ? ' · ' + fmtN(a.ignoredSkipped) + ' ignored skipped' : ''}</div>
+        </div>
+      </label>`).join('');
+    const pct = imp.progress && imp.progress.total ? Math.round(100 * imp.progress.done / imp.progress.total) : 0;
+    openSheet(`<h2>Import Rocket Money CSV<button class="close" data-act="rm-cancel" ${imp.busy ? 'disabled' : ''}>✕</button></h2>
+      <div class="note" data-testid="rm-file-name">${esc(imp.fileName)} · ${fmtN(imp.parsed.rows.length)} rows · ${plan.accounts.length} account${plan.accounts.length === 1 ? '' : 's'}${t.invalid ? ' · ' + fmtN(t.invalid) + ' unreadable row' + (t.invalid === 1 ? '' : 's') + ' skipped' : ''}</div>
+      <div class="toggle" style="margin-top:8px"><div><div>Skip rows marked Ignored From = everything</div><div class="d">Rows you hid in Rocket Money stay out of MoneyLine.</div></div><button class="switch ${imp.skipIgnored ? 'on' : ''}" data-act="rm-toggle-ignored" data-testid="rm-skip-ignored" role="switch" aria-checked="${imp.skipIgnored}" aria-label="Skip rows marked Ignored From = everything" ${imp.busy ? 'disabled' : ''}></button></div>
+      <div class="group">Accounts in this file</div>
+      <div class="imp-list">${rows}</div>
+      ${imp.error ? `<div class="demo-banner" data-testid="rm-error" style="margin-top:10px">Import failed: ${esc(imp.error)}</div>` : ''}
+      ${imp.busy ? `<div class="imp-progress" data-testid="rm-progress"><div class="bar"><i style="width:${pct}%"></i></div><div class="note" data-testid="rm-progress-text">Importing ${fmtN(imp.progress ? imp.progress.done : 0)} / ${fmtN(imp.progress ? imp.progress.total : t.toImport)}...</div></div>` : ''}
+      <div style="display:flex;gap:8px;margin-top:14px"><button class="btn" data-act="rm-import" data-testid="rm-import-btn" ${imp.busy || !t.toImport ? 'disabled' : ''}>Import ${fmtN(t.toImport)} transaction${t.toImport === 1 ? '' : 's'}</button><button class="btn sec" data-act="rm-cancel" data-testid="rm-cancel" ${imp.busy ? 'disabled' : ''}>Cancel</button></div>`, 'rm-import');
+  }
+
+  async function onCsvPicked(file) {
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = MLImport.parseRocketMoney(text);
+      if (!parsed.ok) { toast(parsed.error); return; }
+      if (!parsed.rows.length) { toast('No transactions found in that CSV.'); return; }
+      imp = { parsed, fileName: file.name || 'export.csv', skipIgnored: true, selected: {}, busy: false, progress: null, summary: null, error: '' };
+      renderImportSheet();
+    } catch (e) { toast('Could not read that file: ' + (e.message || e)); }
+  }
+
+  async function runImport() {
+    if (!imp || imp.busy) return;
+    const plan = currentPlan();
+    if (!plan.totals.toImport) return;
+    imp.busy = true; imp.error = ''; imp.progress = { done: 0, total: plan.totals.toImport };
+    renderImportSheet();
+    try {
+      let summary;
+      if (live && cloud) {
+        if (cloud.hasDirty()) await cloud.push(state); // save pending edits first so the refresh below can't lose them
+        const res = await cloud.importRocketMoney(plan, (done, total) => { imp.progress = { done, total }; renderImportSheet(); });
+        const before = new Set(state.transactions.map(t => t.external_tx_id));
+        const next = await cloud.pull(clone(state));
+        next.today = todayLocal(); next.settings.theme = state.settings.theme;
+        state = next; lastSnap = clone(state); cloud.saveCache(state);
+        const updated = plan.txRows.filter(r => before.has(r.external_tx_id)).length;
+        summary = { imported: res.imported, updated, overlapSkipped: plan.totals.overlapSkipped, ignoredSkipped: plan.totals.ignoredSkipped, accountsMatched: plan.totals.accountsMatched, accountsCreated: res.accountsCreated };
+      } else {
+        const batches = MLImport.chunk(plan.txRows, MLImport.BATCH_SIZE);
+        let done = 0;
+        for (const b of batches) { done += b.length; imp.progress = { done, total: plan.txRows.length }; renderImportSheet(); await new Promise(r => setTimeout(r, 120)); }
+        const res = MLImport.applyPlanLocal(state, plan);
+        try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
+        summary = res;
+      }
+      imp.busy = false; imp.summary = summary;
+      render(); renderImportSheet();
+    } catch (e) {
+      imp.busy = false; imp.error = e.message || String(e);
+      renderImportSheet();
+    }
+  }
+
   // ------------------------------------------------------------------ SETTINGS
   function renderSettings() {
     const st = state.settings, pay = st.pay, plan = ML.paycheckPlan(pay, curMonth());
@@ -412,6 +516,7 @@
         ${['needs', 'wants'].map(bk => `<div class="group">${bucketName(bk)}</div>` + ML.CATEGORIES.filter(c => c.bucket === bk).map(c => `<div class="field"><label><span class="dot" style="display:inline-block;background:${bucketColor(bk)};margin-right:6px"></span>${esc(c.name)}${c.group === 'Fixed Bills' ? ' <span style="color:var(--muted)">· fixed</span>' : ''}</label><input type="number" inputmode="decimal" data-cap="${c.id}" value="${Number(st.caps[c.id]) || 0}" min="0"></div>`).join('')).join('')}
         <div class="note" style="margin-top:8px">Caps total: <b class="num" style="color:var(--text)">${money(Object.values(st.caps || {}).reduce((a, v) => a + (Number(v) || 0), 0))}</b>. They drive the Monthly Projection and the peel-off into Level Goals.</div>
       </section>
+      ${importSection()}
       <section class="card" data-testid="theme-settings">
         <h2>Theme <span class="hint">Crepe &amp; Timber is the default</span></h2>
         <div class="themes">${Object.values(THEMES).map(th => `<button class="theme ${document.documentElement.getAttribute('data-theme') === th.id ? 'on' : ''}" data-act="theme" data-theme-id="${th.id}"><img src="icons/logo-ml2.svg" alt="${th.name} logo"><div>${th.name}</div><div class="sw"><i style="background:${th.bg};border:1px solid #8a7d6a"></i><i style="background:${th.primary}"></i><i style="background:${th.accent}"></i></div></button>`).join('')}</div>
@@ -431,7 +536,7 @@
         <div class="tx"><div class="ico">🔒</div><div class="grow"><div class="m">Bank sync: owned by Buffett</div><div class="s">Read-only Finance connector → MoneyLine's moneyline_* tables in your household.</div></div></div>
         ${cloudReady ? `<div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-act="signin">Sign in to shared budget</button>${forceDemo && authUser ? '<a class="btn sec" href="./" style="text-decoration:none">Back to live</a>' : ''}</div>` : ''}`}
       </section>
-      ${live ? `<section class="card"><div class="note">MoneyLine v1.3.4 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.3.4 · demo data</div></section>`}`;
+      ${live ? `<section class="card"><div class="note">MoneyLine v1.4.0 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.4.0 · demo data</div></section>`}`;
   }
 
   // ------------------------------------------------------------------ shell
@@ -482,7 +587,7 @@
     switch (act) {
       case 'tab': tab = el.dataset.tab; window.scrollTo(0, 0); break;
       case 'drill': if (el.dataset.bucket === 'income') openIncomeDrill(); else openDrill(el.dataset.bucket); return;
-      case 'close-sheet': case 'sheet-back': closeSheet(); return;
+      case 'close-sheet': case 'sheet-back': if (imp && imp.busy) return; imp = null; closeSheet(); return;
       case 'peel-toggle': { const s = el.dataset.src; state.settings.peel[s] = !state.settings.peel[s]; break; }
       case 'apply-peel': {
         snapshot(); const s = summary(); const peel = ML.peelOff(state, s);
@@ -567,6 +672,10 @@
       case 'signin-submit': doSignIn(); return;
       case 'signout': doSignOut(); return;
       case 'sync-now': refreshLive(true); return;
+      case 'rm-pick': { const f = $('#rmCsvFile'); if (f) { f.value = ''; f.click(); } return; }
+      case 'rm-toggle-ignored': { if (imp && !imp.busy) { imp.skipIgnored = !imp.skipIgnored; renderImportSheet(); } return; }
+      case 'rm-import': { runImport(); return; }
+      case 'rm-cancel': { if (imp && imp.busy) return; imp = null; closeSheet(); return; }
       case 'undo': { if (undoSnap) { state = JSON.parse(undoSnap); undoSnap = null; } $('#toast-root').innerHTML = ''; break; }
     }
     save(); render();
@@ -588,6 +697,8 @@
     if (e.target.matches('[data-split-amt]')) { const tx = state.transactions.find(t => t._splitDraft); if (!tx) return; readSplitDraft(tx); updateSplitMeta(tx); }
   });
   document.addEventListener('change', e => {
+    if (e.target.id === 'rmCsvFile') { const f = e.target.files && e.target.files[0]; onCsvPicked(f); return; }
+    if (e.target.matches('[data-rm-acct]')) { if (imp && !imp.busy) { imp.selected[e.target.dataset.rmAcct] = e.target.checked; renderImportSheet(); } return; }
     if (e.target.matches('[data-split-cat]')) { const tx = state.transactions.find(t => t._splitDraft); if (tx) readSplitDraft(tx); return; }
     const cap = e.target.dataset.cap;
     if (cap) { state.settings.caps = { ...(state.settings.caps || {}), [cap]: Math.max(0, Number(e.target.value) || 0) }; save(); render(); return; }

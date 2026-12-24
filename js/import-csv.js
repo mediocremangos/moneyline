@@ -1,0 +1,307 @@
+// MoneyLine v1.4.0 — Rocket Money CSV import (pure logic, no DOM, no network).
+// Works in the browser (window.MLImport) and in Node unit tests (module.exports).
+//
+// Rocket Money CSV sign convention: POSITIVE = money out, NEGATIVE = money in.
+// MoneyLine convention:            NEGATIVE = money out, POSITIVE = money in.
+// So every Amount is negated on import.
+//
+// Imported transactions get a deterministic external_tx_id "rm:<hash>" so re-uploading the same CSV
+// is idempotent, while legitimate same-day repeat purchases (identical rows) keep distinct ids via
+// a per-key occurrence index computed over the whole file (before any filtering).
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.MLImport = factory();
+})(globalThis, function () {
+  'use strict';
+
+  const RM_PREFIX = 'rm:';
+  const ACCT_PREFIX = 'rocketmoney:';
+  const BATCH_SIZE = 375;
+  const COLUMNS = ['Date', 'Original Date', 'Account Type', 'Account Name', 'Account Number', 'Institution Name', 'Name', 'Custom Name', 'Amount', 'Description', 'Category', 'Note', 'Ignored From', 'Tax Deductible', 'Transaction Tags'];
+  // Only these columns are ever sent when upserting imported transactions, so user-owned columns
+  // (category, bucket, splits, one_off, irregular_income, transfer_override, reviewed, edited_by, deleted) are never overwritten.
+  const TX_IMPORT_COLUMNS = ['household_id', 'account_id', 'external_tx_id', 'posted_on', 'merchant', 'description', 'amount', 'pending', 'plaid_category'];
+  const ACCT_IMPORT_COLUMNS = ['household_id', 'external_acct_id', 'name', 'type', 'mask'];
+
+  // ------------------------------------------------------------ RFC-4180 CSV
+  function parseCsv(text) {
+    text = String(text == null ? '' : text);
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    const rows = []; let row = [], field = '', inQ = false, i = 0;
+    const endField = () => { row.push(field); field = ''; };
+    const endRow = () => { endField(); rows.push(row); row = []; };
+    while (i < text.length) {
+      const c = text[i];
+      if (inQ) {
+        if (c === '"') {
+          if (text[i + 1] === '"') { field += '"'; i += 2; continue; }
+          inQ = false; i++; continue;
+        }
+        field += c; i++; continue;
+      }
+      if (c === '"' && field === '') { inQ = true; i++; continue; }
+      if (c === ',') { endField(); i++; continue; }
+      if (c === '\r') { endRow(); if (text[i + 1] === '\n') i++; i++; continue; }
+      if (c === '\n') { endRow(); i++; continue; }
+      field += c; i++;
+    }
+    if (field !== '' || row.length) endRow();
+    return rows.filter(r => !(r.length === 1 && r[0].trim() === ''));
+  }
+
+  const hkey = h => String(h || '').replace(/^\uFEFF/, '').trim().toLowerCase().replace(/[_\s]+/g, ' ');
+
+  // ------------------------------------------------------------ field helpers
+  function parseAmount(v) {
+    let s = String(v == null ? '' : v).trim();
+    if (!s) return null;
+    let neg = false;
+    if (/^\(.*\)$/.test(s)) { neg = true; s = s.slice(1, -1); }
+    s = s.replace(/[$,\s]/g, '').replace(/^USD/i, '');
+    if (/^-/.test(s)) { neg = !neg; s = s.slice(1); } else if (/^\+/.test(s)) s = s.slice(1);
+    if (/-$/.test(s)) { neg = !neg; s = s.slice(0, -1); }
+    if (!/^\d*\.?\d*$/.test(s) || s === '' || s === '.') return null;
+    const n = Number(s);
+    if (!isFinite(n)) return null;
+    return neg ? -n : n;
+  }
+  const r2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
+  const cents = n => Math.round(n * 100);
+
+  const pad = n => String(n).padStart(2, '0');
+  function validYmd(y, m, d) {
+    if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+  function parseDate(v) {
+    const s = String(v == null ? '' : v).trim();
+    if (!s) return null;
+    let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ].*)?$/);
+    if (m) { const y = +m[1], mo = +m[2], d = +m[3]; return validYmd(y, mo, d) ? y + '-' + pad(mo) + '-' + pad(d) : null; }
+    m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/); // US M/D/YYYY
+    if (m) { let y = +m[3]; if (m[3].length === 2) y += 2000; const mo = +m[1], d = +m[2]; return validYmd(y, mo, d) ? y + '-' + pad(mo) + '-' + pad(d) : null; }
+    return null;
+  }
+
+  const normText = s => String(s == null ? '' : s).toLowerCase().replace(/\s+/g, ' ').trim();
+  const last4 = s => { const d = String(s == null ? '' : s).replace(/\D+/g, ''); return d ? d.slice(-4) : ''; };
+  const slugify = s => String(s == null ? '' : s).toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+
+  function mapAccountType(csvType, name) {
+    const t = normText(csvType), n = normText(name);
+    if (/credit/.test(t)) return 'credit';
+    if (/saving/.test(t) || (/cash|bank|depository/.test(t) && /saving|money market/.test(n))) return 'savings';
+    if (/invest|brokerage|retirement/.test(t)) return 'investment';
+    if (/loan|mortgage/.test(t)) return 'loan';
+    if (/cash|checking|bank|depository/.test(t)) return 'checking';
+    if (/saving/.test(n)) return 'savings';
+    if (/checking/.test(n)) return 'checking';
+    return 'other';
+  }
+
+  function accountSlug(institution, name, mask) {
+    const parts = [slugify(institution), slugify(name), mask || ''].filter(Boolean);
+    return parts.join('-') || 'account';
+  }
+
+  // ------------------------------------------------------------ hashing (deterministic, sync, browser + Node)
+  function fnv(str, seed) {
+    let h = seed >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      h ^= c & 0xff; h = Math.imul(h, 0x01000193) >>> 0;
+      h ^= c >>> 8; h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return h >>> 0;
+  }
+  const hex8 = h => h.toString(16).padStart(8, '0');
+  function txHash(accountKey, postedOn, amountCents, normName, normDesc, occurrence) {
+    const s = JSON.stringify([accountKey, postedOn, amountCents, normName, normDesc, occurrence]);
+    return hex8(fnv(s, 0x811c9dc5)) + hex8(fnv(s, 0x9747b28c)) + hex8(fnv(s.length + '|' + s, 0x01000193 ^ 0x5bd1e995));
+  }
+
+  // ------------------------------------------------------------ parse Rocket Money export
+  function parseRocketMoney(text) {
+    const table = parseCsv(text);
+    if (!table.length) return { ok: false, error: 'The file is empty.', rows: [], accounts: [], skippedInvalid: 0 };
+    const header = table[0].map(hkey);
+    const idx = {};
+    for (const col of COLUMNS) { const j = header.indexOf(hkey(col)); if (j >= 0) idx[col] = j; }
+    const missing = [];
+    if (idx['Date'] == null && idx['Original Date'] == null) missing.push('Date');
+    for (const c of ['Amount', 'Account Name']) if (idx[c] == null) missing.push(c);
+    if (missing.length) return { ok: false, error: 'This does not look like a Rocket Money export (missing column' + (missing.length > 1 ? 's' : '') + ': ' + missing.join(', ') + ').', rows: [], accounts: [], skippedInvalid: 0 };
+    const get = (r, c) => (idx[c] == null ? '' : String(r[idx[c]] == null ? '' : r[idx[c]]));
+    const rows = [], accounts = new Map(); const occ = new Map(); let skippedInvalid = 0;
+    for (let k = 1; k < table.length; k++) {
+      const r = table[k];
+      const posted = parseDate(get(r, 'Date')) || parseDate(get(r, 'Original Date'));
+      const rmAmount = parseAmount(get(r, 'Amount'));
+      if (!posted || rmAmount == null) { skippedInvalid++; continue; }
+      const institution = get(r, 'Institution Name').trim();
+      const acctName = get(r, 'Account Name').trim();
+      const mask = last4(get(r, 'Account Number'));
+      const csvType = get(r, 'Account Type').trim();
+      const acctKey = [normText(institution), normText(acctName), mask, normText(csvType)].join('|');
+      if (!accounts.has(acctKey)) {
+        const slug = accountSlug(institution, acctName, mask);
+        accounts.set(acctKey, { key: acctKey, name: acctName || institution || 'Account', institution, mask, csvType, type: mapAccountType(csvType, acctName), slug, externalAcctId: ACCT_PREFIX + slug, rowCount: 0 });
+      }
+      accounts.get(acctKey).rowCount++;
+      const name = get(r, 'Name').trim(), custom = get(r, 'Custom Name').trim(), desc = get(r, 'Description').trim();
+      const merchant = custom || name || desc || 'Unknown';
+      const amount = r2(-rmAmount) || 0; // sign flip; avoid -0
+      const amountCents = cents(amount);
+      const occKey = JSON.stringify([acctKey, posted, amountCents, normText(name || custom), normText(desc)]);
+      const occurrence = (occ.get(occKey) || 0) + 1; occ.set(occKey, occurrence);
+      rows.push({
+        line: k + 1, accountKey: acctKey, posted_on: posted, merchant, description: desc || name || custom,
+        amount, amount_cents: amountCents, occurrence,
+        plaid_category: get(r, 'Category').trim() || null,
+        ignoredEverything: get(r, 'Ignored From').trim().toLowerCase() === 'everything',
+        external_tx_id: RM_PREFIX + txHash(acctKey, posted, amountCents, normText(name || custom), normText(desc), occurrence),
+      });
+    }
+    return { ok: true, rows, accounts: [...accounts.values()], skippedInvalid };
+  }
+
+  // ------------------------------------------------------------ account matching
+  const tokens = s => normText(s).replace(/[^a-z0-9 ]+/g, ' ').split(' ').filter(w => w.length > 1 && !['the', 'account', 'demo'].includes(w));
+  function similarity(a, b) {
+    const A = new Set(tokens(a)), B = new Set(tokens(b));
+    if (!A.size || !B.size) return 0;
+    let n = 0; for (const w of A) if (B.has(w)) n++;
+    return n / Math.min(A.size, B.size);
+  }
+  // Returns { account, reason } or null.
+  function matchAccount(csvAcct, existing) {
+    existing = (existing || []).filter(a => !a.deleted);
+    const byExt = existing.find(a => a.external_acct_id && a.external_acct_id === csvAcct.externalAcctId);
+    if (byExt) return { account: byExt, reason: 'previous Rocket Money import' };
+    let best = null;
+    for (const a of existing) {
+      const am = last4(a.mask);
+      let score = 0; const why = [];
+      const maskEq = csvAcct.mask && am && csvAcct.mask === am;
+      if (csvAcct.mask && am && !maskEq) continue; // both have masks and they differ: never the same account
+      if (maskEq) { score += 10; why.push('last 4 ••' + am); }
+      const typeEq = a.type === csvAcct.type;
+      if (typeEq) { score += 3; why.push(a.type); }
+      const nameSim = Math.max(similarity(csvAcct.name, a.name), similarity(csvAcct.institution + ' ' + csvAcct.name, a.name));
+      if (nameSim >= 0.5) { score += 2; why.push('name'); }
+      const instSim = csvAcct.institution ? similarity(csvAcct.institution, a.name) : 0;
+      if (instSim >= 0.5) { score += 1; why.push('institution'); }
+      // Accept: same mask plus at least one of type/name/institution agreeing; or (no masks) same type + strong name match.
+      const accept = maskEq ? (typeEq || nameSim >= 0.5 || instSim >= 0.5) : (!csvAcct.mask || !am) && typeEq && nameSim >= 0.5;
+      if (!accept) continue;
+      if (!best || score > best.score) best = { account: a, score, reason: why.join(', ') };
+    }
+    return best ? { account: best.account, reason: best.reason } : null;
+  }
+
+  // Earliest posted date of live (non-CSV, not deleted) transactions on an account, or null.
+  function earliestLiveDate(accountId, transactions) {
+    let min = null;
+    for (const t of transactions || []) {
+      if (t.account_id !== accountId || t.deleted) continue;
+      const ext = t.external_tx_id || '';
+      if (ext.startsWith(RM_PREFIX)) continue;
+      const d = t.date || t.posted_on;
+      if (d && (min == null || d < min)) min = d;
+    }
+    return min;
+  }
+
+  // ------------------------------------------------------------ import plan (preview)
+  // opts: { skipIgnored = true, selected = { [accountKey]: bool } (default all selected) }
+  function buildPlan(parsed, state, opts) {
+    opts = opts || {};
+    const skipIgnored = opts.skipIgnored !== false;
+    const selected = opts.selected || {};
+    const exAccts = (state && state.accounts) || [], exTx = (state && state.transactions) || [];
+    const existingIds = new Set(exTx.map(t => t.external_tx_id).filter(Boolean));
+    const accounts = parsed.accounts.map(ca => {
+      const m = matchAccount(ca, exAccts);
+      const cutoff = m ? earliestLiveDate(m.account.id, exTx) : null;
+      return {
+        key: ca.key, name: ca.name, institution: ca.institution, mask: ca.mask, type: ca.type, csvType: ca.csvType,
+        slug: ca.slug, externalAcctId: ca.externalAcctId,
+        matched: !!m, matchedAccountId: m ? m.account.id : null, matchedName: m ? m.account.name : null, matchReason: m ? m.reason : null,
+        cutoff, selected: selected[ca.key] !== false,
+        total: 0, toImport: 0, overlapSkipped: 0, ignoredSkipped: 0, alreadyImported: 0,
+      };
+    });
+    const byKey = new Map(accounts.map(a => [a.key, a]));
+    const txRows = [], newAccounts = [];
+    for (const r of parsed.rows) {
+      const a = byKey.get(r.accountKey); a.total++;
+      if (!a.selected) continue;
+      if (skipIgnored && r.ignoredEverything) { a.ignoredSkipped++; continue; }
+      if (a.cutoff && r.posted_on >= a.cutoff) { a.overlapSkipped++; continue; }
+      if (existingIds.has(r.external_tx_id)) a.alreadyImported++;
+      a.toImport++;
+      txRows.push({ ...r, targetAccountId: a.matchedAccountId });
+    }
+    for (const a of accounts) if (a.selected && !a.matched && a.toImport > 0) newAccounts.push({ external_acct_id: a.externalAcctId, name: a.institution && !normText(a.name).includes(normText(a.institution)) ? a.institution + ' ' + a.name : a.name, type: a.type, mask: a.mask || null, key: a.key });
+    const sum = f => accounts.reduce((s, a) => s + a[f], 0);
+    return {
+      accounts, txRows, newAccounts, skipIgnored,
+      totals: {
+        toImport: sum('toImport'), overlapSkipped: sum('overlapSkipped'), ignoredSkipped: sum('ignoredSkipped'), alreadyImported: sum('alreadyImported'),
+        accountsMatched: accounts.filter(a => a.selected && a.matched && a.toImport > 0).length,
+        accountsCreated: newAccounts.length,
+        invalid: parsed.skippedInvalid || 0,
+      },
+    };
+  }
+
+  function chunk(arr, size) {
+    size = size || BATCH_SIZE;
+    const out = [];
+    for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+    return out;
+  }
+
+  // DB rows for new accounts (insert-if-missing; never updates an existing account row).
+  function accountDbRows(plan, hid) {
+    return plan.newAccounts.map(a => ({ household_id: hid, external_acct_id: a.external_acct_id, name: a.name, type: a.type, mask: a.mask }));
+  }
+  // DB rows for transactions: ONLY bank/import columns.
+  function txDbRows(rows, hid, acctIdByKey, plan) {
+    return rows.map(r => {
+      const a = plan.accounts.find(x => x.key === r.accountKey);
+      const account_id = r.targetAccountId || acctIdByKey[a.externalAcctId] || null;
+      return { household_id: hid, account_id, external_tx_id: r.external_tx_id, posted_on: r.posted_on, merchant: r.merchant, description: r.description || null, amount: r.amount, pending: false, plaid_category: r.plaid_category };
+    });
+  }
+
+  // ------------------------------------------------------------ local / demo mode apply
+  // Merges the plan into a local state object (mutates and returns it). Idempotent by external_tx_id;
+  // existing rows keep their user-owned fields (category, bucket, splits, flags, reviewed, deleted).
+  function applyPlanLocal(state, plan) {
+    state.accounts = state.accounts || []; state.transactions = state.transactions || [];
+    const acctIdByKey = {};
+    let created = 0;
+    for (const na of plan.newAccounts) {
+      let a = state.accounts.find(x => x.external_acct_id === na.external_acct_id);
+      if (!a) { a = { id: na.external_acct_id, external_acct_id: na.external_acct_id, name: na.name, type: na.type, mask: na.mask, balance: null }; state.accounts.push(a); created++; }
+      acctIdByKey[na.external_acct_id] = a.id;
+    }
+    const byExt = new Map(state.transactions.filter(t => t.external_tx_id).map(t => [t.external_tx_id, t]));
+    let inserted = 0, updated = 0;
+    for (const r of txDbRows(plan.txRows, null, acctIdByKey, plan)) {
+      const ex = byExt.get(r.external_tx_id);
+      if (ex) {
+        Object.assign(ex, { account_id: r.account_id, date: r.posted_on, merchant: r.merchant, description: r.description, amount: r.amount, pending: false, plaid_category: r.plaid_category });
+        updated++;
+      } else {
+        const t = { id: r.external_tx_id, external_tx_id: r.external_tx_id, account_id: r.account_id, date: r.posted_on, merchant: r.merchant, description: r.description, amount: r.amount, pending: false, plaid_category: r.plaid_category, category: null, bucket: null, splits: null, oneOff: false, irregular: false, reviewed: false, deleted: false };
+        state.transactions.push(t); byExt.set(t.external_tx_id, t); inserted++;
+      }
+    }
+    return { imported: inserted + updated, inserted, updated, overlapSkipped: plan.totals.overlapSkipped, ignoredSkipped: plan.totals.ignoredSkipped, accountsMatched: plan.totals.accountsMatched, accountsCreated: created };
+  }
+
+  return { RM_PREFIX, ACCT_PREFIX, BATCH_SIZE, COLUMNS, TX_IMPORT_COLUMNS, ACCT_IMPORT_COLUMNS, parseCsv, parseAmount, parseDate, mapAccountType, accountSlug, last4, txHash, parseRocketMoney, matchAccount, earliestLiveDate, buildPlan, chunk, accountDbRows, txDbRows, applyPlanLocal };
+});
