@@ -1,6 +1,8 @@
 // MoneyLine — pure budgeting logic (no DOM). Works in the browser (window.ML) and in Node tests (module.exports).
 // Amount sign convention (MoneyLine internal): NEGATIVE = money out of the account, POSITIVE = money in.
-// Plaid uses the opposite sign; Buffett's sync flips it on import (see supabase/schema.sql).
+// Grok Bot's Finance connector already returns negative = money out and positive = money in across every
+// account type (checking, savings, credit, wallet), so NO sign flip is needed when syncing from the
+// Finance connector. Raw Plaid APIs use the opposite sign and would need negation, only if ever used directly.
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.ML = factory();
@@ -85,7 +87,10 @@
   }
 
   // ---------------------------------------------------------------- transfers & card payments
-  const TRANSFER_KEYWORDS = /(\btransfer\b|\bxfer\b|\bautopay\b|auto[- ]?pay|payment thank you|thank you.*payment|credit crd|card ?payment|\bcrd (auto)?pay|online pmt|epayment|e-payment|payment to chase card|cardmember serv|applecard|to savings|from savings|to checking|from checking|brokerage|vanguard|fidelity|schwab|robinhood|\bhsa\b|zelle to self)/i;
+  // Keep aligned with public.moneyline_monthly_rollup (supabase/schema.sql). Postgres spells word boundaries \y; JS uses \b.
+  const TRANSFER_KEYWORDS = /(transfer|xfer|funds transfer cr|funds transfer db|auto[- ]?pay|autopay|mobile pymt|online payment|internet payment|web pymt|ach payment|online pmt|epayment|e-payment|payment[^a-z0-9]*thank ?you|thank ?you[^a-z0-9]*payment|credit crd|card ?payment|crd (auto)?pay|cardmember serv|venmo.*(payment|transfer|cash ?out|add funds|card)|(payment|transfer).*venmo|payment to chase card|applecard|to savings|from savings|to checking|from checking|brokerage|vanguard|fidelity|schwab|robinhood|\bhsa\b|zelle to self)/i;
+  // Positive inflow on a credit-card account whose label looks like a card payment (incl. Venmo-to-card). Genuine merchant refunds do not match.
+  const CREDIT_CARD_PAYMENT_KEYWORDS = /(\bpayment\b|\bpymt\b|\bpmt\b|thank ?you|autopay|auto[- ]?pay|\bvenmo\b|transfer|xfer)/i;
   const SAVINGS_KEYWORDS = /(to savings|from savings|brokerage|vanguard|fidelity|schwab|robinhood|\bhsa\b|401k|roth|ally bank|high yield)/i;
 
   // Returns { ids:Set auto-detected, pairs:[{a,b}] }. Opposite-sign, same-amount matches across two accounts within ±windowDays,
@@ -116,7 +121,13 @@
         if (bothKw || landing || savingsLanding) { used.add(best.id); ids.add(o.id); ids.add(best.id); pairs.push({ a: o.id, b: best.id }); reasons[o.id] = reasons[best.id] = 'matched'; }
       }
     }
-    for (const t of live) if (!ids.has(t.id) && TRANSFER_KEYWORDS.test(text(t))) { ids.add(t.id); reasons[t.id] = 'keyword'; }
+    for (const t of live) {
+      if (ids.has(t.id)) continue;
+      if (TRANSFER_KEYWORDS.test(text(t))) { ids.add(t.id); reasons[t.id] = 'keyword'; continue; }
+      // Single-sided credit-card payments (the checking side may not be synced) must not count as income.
+      const acct = (opts.accountsById || {})[t.account_id];
+      if (acct && acct.type === 'credit' && t.amount > 0 && CREDIT_CARD_PAYMENT_KEYWORDS.test(text(t))) { ids.add(t.id); reasons[t.id] = 'card_payment'; }
+    }
     return { ids, pairs, reasons };
   }
   const text = t => ((t.merchant || '') + ' ' + (t.description || ''));

@@ -64,7 +64,7 @@
     }
     // irregular income kept separate from baseline
     add('2026-10-15', 'chk', 'IRS TREAS 310 TAX REF', 0, null, { deleted: true });
-    add('2026-11-12', 'chk', 'VENMO CASHOUT (TRAILER PART SALE)', 260.00, 'other_income', { irregular: true });
+    add('2026-11-12', 'chk', 'TRAILER PART SALE', 260.00, 'other_income', { irregular: true });
 
     // ---- current month review-queue items (unreviewed) ----
     add('2026-12-23', 'cc', 'COSTCO WHSE', -248.12, null, { reviewed: false, splits: [{ category: 'groceries', bucket: 'needs', amount: 171.40 }, { category: 'shopping', bucket: 'wants', amount: 76.72 }] });
