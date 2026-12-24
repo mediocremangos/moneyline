@@ -1,5 +1,5 @@
 // MoneyLine service worker: precache the app shell, then stale-while-revalidate so it opens instantly and offline.
-const VERSION = 'moneyline-v1.3.0';
+const VERSION = 'moneyline-v1.3.1';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'config.js', 'css/app.css',
   'js/logic.js', 'js/mock.js', 'js/cloud.js', 'js/vendor/supabase.js', 'js/app.js',
