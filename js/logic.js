@@ -124,6 +124,9 @@
     for (const t of live) {
       if (ids.has(t.id)) continue;
       if (TRANSFER_KEYWORDS.test(text(t))) { ids.add(t.id); reasons[t.id] = 'keyword'; continue; }
+      // v1.5.0: rows the bank/Rocket Money already tagged as a transfer or card payment (e.g. incoming TRANSFER_IN_*).
+      if (isTransferCategory(plaidCat(t))) { ids.add(t.id); reasons[t.id] = 'category'; continue; }
+      if (t.category === 'transfer' || t.bucket === 'transfer') { ids.add(t.id); reasons[t.id] = 'category'; continue; }
       // Single-sided credit-card payments (the checking side may not be synced) must not count as income.
       const acct = (opts.accountsById || {})[t.account_id];
       if (acct && acct.type === 'credit' && t.amount > 0 && CREDIT_CARD_PAYMENT_KEYWORDS.test(text(t))) { ids.add(t.id); reasons[t.id] = 'card_payment'; }
@@ -132,11 +135,38 @@
   }
   const text = t => ((t.merchant || '') + ' ' + (t.description || ''));
 
+  // v1.5.0: bank/connector category tags that mean a transfer or credit-card payment (Plaid-style TRANSFER_IN_* / TRANSFER_OUT_* /
+  // LOAN_PAYMENTS_CREDIT_CARD_PAYMENT, plus Rocket Money labels stored in plaid_category such as "Internal Transfers",
+  // "Credit Card Payment", "Transfer"). Keep aligned with public.moneyline_monthly_rollup.
+  const PLAID_TRANSFER_CATEGORY = /^(transfer_in|transfer_out|loan_payments_credit_card_payment)/i;
+  const PLAID_TRANSFER_CATEGORY_WORD = /(^|[_ ])transfer(_in|_out)?($|[_ ])/i;
+  const RM_TRANSFER_CATEGORY = /^\s*(internal transfers?|transfers?|credit card payments?|card payments?|account transfers?)\s*$/i;
+  function isTransferCategory(cat) {
+    const c = String(cat == null ? '' : cat).trim();
+    if (!c) return false;
+    return PLAID_TRANSFER_CATEGORY.test(c) || PLAID_TRANSFER_CATEGORY_WORD.test(c) || RM_TRANSFER_CATEGORY.test(c);
+  }
+  const plaidCat = t => t.plaid_category != null ? t.plaid_category : t.plaidCategory;
+
   function isTransfer(tx, det) {
     if (tx.transferOverride === 'transfer') return true;
     if (tx.transferOverride === 'not_transfer') return false;
-    return det.ids.has(tx.id);
+    if (det && det.ids.has(tx.id)) return true;
+    return isTransferCategory(plaidCat(tx)) || tx.category === 'transfer' || tx.bucket === 'transfer';
   }
+
+  // ---------------------------------------------------------------- bulk review (v1.5.0)
+  // Unreviewed, non-deleted transactions posted before "date" (YYYY-MM-DD). Used by "Mark older reviewed".
+  function unreviewedBefore(transactions, date) {
+    if (!date) return [];
+    return (transactions || []).filter(t => !t.deleted && !t.reviewed && (t.date || t.posted_on) < date);
+  }
+  function markReviewedBefore(transactions, date) {
+    const list = unreviewedBefore(transactions, date);
+    for (const t of list) t.reviewed = true;
+    return list.length;
+  }
+  const firstOfMonth = today => String(today || '').slice(0, 7) + '-01';
 
   // Savings-account side of a transfer = money moved to savings/investing (counted in the Savings bucket, not spending).
   function isSavingsMove(tx, accountsById) {
@@ -182,6 +212,14 @@
         continue;
       }
       if (tx.amount > 0) {
+        // v1.5.0: a store refund / return is money back on a purchase. When the positive row is categorized (explicit bucket,
+        // category, or merchant rule) into needs or wants, it offsets that spending instead of counting as income.
+        const rCat = tx.category || (rule ? rule.category : null);
+        const rBucket = tx.bucket || (rCat && CAT[rCat] ? CAT[rCat].bucket : null) || (!tx.category && rule ? rule.bucket : null) || null;
+        if (rBucket === 'needs' || rBucket === 'wants') {
+          rows.push({ ...base, kind: 'spending', bucket: rBucket, category: rCat, amount: -tx.amount, oneOff: !!tx.oneOff || rCat === 'oneoffs', refund: true, ruled: !tx.category && !!rule, uncategorized: false });
+          continue;
+        }
         const cat = tx.category || (rule && rule.category === 'paycheck' ? 'paycheck' : null) || (/payroll|salary|direct dep|gusto|adp/i.test(text(tx)) ? 'paycheck' : 'other_income');
         rows.push({ ...base, kind: 'income', bucket: 'income', category: cat, amount: tx.amount, irregular: cat === 'other_income' || !!tx.irregular });
         continue;
@@ -406,7 +444,7 @@
   }
 
   return { CATEGORIES, CAT, BUCKETS, catName, ymd, addDays, daysBetween, daysInMonth, addMonths, monthLabel, monthOf, r2, fmtMoney,
-    steadyMonthlyIncome, paydaysInMonth, paycheckPlan, TRANSFER_KEYWORDS, detectTransfers, isTransfer, ruleMatches, findRule, normMerchant,
+    steadyMonthlyIncome, paydaysInMonth, paycheckPlan, TRANSFER_KEYWORDS, detectTransfers, isTransfer, isTransferCategory, unreviewedBefore, markReviewedBefore, firstOfMonth, ruleMatches, findRule, normMerchant,
     effectiveRows, bucketTargets, coreFloor, monthProgress, pacing, monthSummary, bucketDrilldown, peelOff, levelGoals, sortGoals, applyPeel, reviewQueue,
     trends, rollingByCategory };
 });

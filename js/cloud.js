@@ -29,7 +29,7 @@
       to: (a, hid) => ({ id: a.id, household_id: hid, external_acct_id: a.external_acct_id || ('manual-' + a.id), name: a.name, type: a.type, mask: a.mask || null, current_balance: a.balance }),
     },
     transactions: {
-      from: r => ({ id: r.id, external_tx_id: r.external_tx_id, account_id: r.account_id, date: r.posted_on, merchant: r.merchant || r.description || 'Unknown', description: r.description, amount: num(r.amount), pending: !!r.pending, category: r.category, bucket: r.bucket, splits: r.splits || null, oneOff: !!r.one_off, irregular: !!r.irregular_income, transferOverride: r.transfer_override || undefined, reviewed: !!r.reviewed, deleted: !!r.deleted }),
+      from: r => ({ id: r.id, external_tx_id: r.external_tx_id, account_id: r.account_id, date: r.posted_on, merchant: r.merchant || r.description || 'Unknown', description: r.description, amount: num(r.amount), pending: !!r.pending, plaid_category: r.plaid_category || null, category: r.category, bucket: r.bucket, splits: r.splits || null, oneOff: !!r.one_off, irregular: !!r.irregular_income, transferOverride: r.transfer_override || undefined, reviewed: !!r.reviewed, deleted: !!r.deleted }),
       to: (t, hid) => ({ id: t.id, household_id: hid, account_id: t.account_id || null, external_tx_id: t.external_tx_id || ('manual-' + t.id), posted_on: t.date, merchant: t.merchant || null, description: t.description || null, amount: t.amount, pending: !!t.pending, category: t.category || null, bucket: (t.splits && t.splits.length) ? null : (t.category && ML.CAT[t.category] ? ML.CAT[t.category].bucket : (t.bucket || null)), splits: t.splits && t.splits.length ? t.splits : null, one_off: !!t.oneOff, irregular_income: !!t.irregular, transfer_override: t.transferOverride || null, reviewed: !!t.reviewed, deleted: !!t.deleted }),
     },
     rules: {
@@ -147,33 +147,92 @@
       this.saveMeta();
     }
 
-    // v1.4.0 Rocket Money CSV import: writes straight from the browser to Supabase with the signed-in user's client.
-    // Accounts first (insert new rocketmoney:* accounts only, never touching existing account rows), then transactions
-    // in batches, upserting on (household_id, external_tx_id) with ONLY bank/import columns so user edits are kept.
+    // v1.5.0 Rocket Money CSV import: writes straight from the browser to Supabase with the signed-in user's client.
+    // Every request checks "error"; every write asks the server to return the rows it saved (.select) and the returned
+    // rows are counted, so the summary reports SERVER-CONFIRMED counts, never the planned count.
+    // Accounts first (insert new rocketmoney:* accounts only, never touching existing account rows), then transactions:
+    //   - already-existing rm: rows -> upsert ONLY bank/import columns (user edits are never overwritten)
+    //   - brand-new rm: rows       -> insert with the auto-mapped category/bucket (+ transfer_override for transfers),
+    //                                 ignoreDuplicates so a concurrent insert can never clobber edits.
     async importRocketMoney(plan, onProgress) {
       const I = globalThis.MLImport, hid = this.hid;
-      if (!hid) throw new Error('Not signed in to a household');
+      if (!hid) throw new Error('Not signed in to a household (no household id). Nothing was uploaded.');
+      const { data: sess } = await this.client.auth.getSession();
+      if (!sess || !sess.session) throw new Error('Your sign-in session has expired. Sign in again, then retry the import. Nothing was uploaded.');
+      const fail = (step, error) => { const e = new Error(step + ': ' + (error.message || String(error)) + (error.code ? ' [' + error.code + ']' : '') + (error.details ? ' - ' + error.details : '') + (error.hint ? ' (' + error.hint + ')' : '')); e.cause = error; return e; };
+
+      // accounts
+      const { data: before, error: berr } = await this.client.from('moneyline_accounts').select('id, external_acct_id').eq('household_id', hid);
+      if (berr) throw fail('Reading accounts failed', berr);
+      const hadExt = new Set((before || []).map(a => a.external_acct_id));
       const acctRows = I.accountDbRows(plan, hid);
       if (acctRows.length) {
         const { error } = await this.client.from('moneyline_accounts').upsert(acctRows, { onConflict: 'household_id,external_acct_id', ignoreDuplicates: true });
-        if (error) throw error;
+        if (error) throw fail('Saving new accounts failed', error);
       }
       const { data: accts, error: aerr } = await this.client.from('moneyline_accounts').select('id, external_acct_id').eq('household_id', hid);
-      if (aerr) throw aerr;
+      if (aerr) throw fail('Reading accounts failed', aerr);
       const acctIdByExt = Object.fromEntries((accts || []).map(a => [a.external_acct_id, a.id]));
+      const accountsCreated = acctRows.filter(a => !hadExt.has(a.external_acct_id) && acctIdByExt[a.external_acct_id]).length;
+      const accountsMissing = acctRows.filter(a => !acctIdByExt[a.external_acct_id]).length;
+      if (accountsMissing) throw new Error(accountsMissing + ' new account(s) were not saved by the server. Nothing else was imported.');
+
       const rows = I.txDbRows(plan.txRows, hid, acctIdByExt, plan);
       const missing = rows.filter(r => !r.account_id).length;
       if (missing) throw new Error(missing + ' imported rows could not be linked to an account');
-      const batches = I.chunk(rows, I.BATCH_SIZE);
-      let done = 0;
-      if (onProgress) onProgress(0, rows.length);
-      for (const b of batches) {
-        const { error } = await this.client.from('moneyline_transactions').upsert(b, { onConflict: 'household_id,external_tx_id' });
-        if (error) throw error;
-        done += b.length;
-        if (onProgress) onProgress(done, rows.length);
+
+      // which rm: ids already exist on the server (batched lookups)
+      const existing = new Set();
+      for (const ids of I.chunk(rows.map(r => r.external_tx_id), 150)) {
+        const { data, error } = await this.client.from('moneyline_transactions').select('external_tx_id').eq('household_id', hid).in('external_tx_id', ids);
+        if (error) throw fail('Checking existing imported rows failed', error);
+        for (const r of data || []) existing.add(r.external_tx_id);
       }
-      return { imported: rows.length, batches: batches.length, accountsCreated: acctRows.length };
+      const newSrc = [], oldSrc = [];
+      plan.txRows.forEach((src, i) => (existing.has(rows[i].external_tx_id) ? oldSrc : newSrc).push(i));
+      const newRows = I.txDbRowsNew(newSrc.map(i => plan.txRows[i]), hid, acctIdByExt, plan);
+      const oldRows = oldSrc.map(i => rows[i]);
+
+      const total = rows.length; let done = 0, inserted = 0, updated = 0, batches = 0;
+      if (onProgress) onProgress(0, total);
+      for (const b of I.chunk(oldRows, I.BATCH_SIZE)) {
+        const { data, error } = await this.client.from('moneyline_transactions').upsert(b, { onConflict: 'household_id,external_tx_id' }).select('id, external_tx_id');
+        if (error) throw fail('Updating existing imported transactions failed (batch ' + (batches + 1) + ')', error);
+        const n = (data || []).length;
+        if (n !== b.length) throw new Error('Server confirmed only ' + n + ' of ' + b.length + ' updated rows in batch ' + (batches + 1) + '. Import stopped.');
+        updated += n; done += b.length; batches++;
+        if (onProgress) onProgress(done, total);
+      }
+      for (const b of I.chunk(newRows, I.BATCH_SIZE)) {
+        const { data, error } = await this.client.from('moneyline_transactions').upsert(b, { onConflict: 'household_id,external_tx_id', ignoreDuplicates: true }).select('id, external_tx_id');
+        if (error) throw fail('Saving new imported transactions failed (batch ' + (batches + 1) + ')', error);
+        inserted += (data || []).length; done += b.length; batches++;
+        if (onProgress) onProgress(done, total);
+      }
+      // final server-side confirmation: count how many of this import's ids exist now
+      let confirmed = 0;
+      for (const ids of I.chunk(rows.map(r => r.external_tx_id), 150)) {
+        const { data, error } = await this.client.from('moneyline_transactions').select('external_tx_id').eq('household_id', hid).in('external_tx_id', ids);
+        if (error) throw fail('Confirming saved rows failed', error);
+        confirmed += (data || []).length;
+      }
+      if (confirmed < rows.length) throw new Error('Server confirmed only ' + confirmed + ' of ' + rows.length + ' imported transactions. Please retry the import (re-uploading is safe and never duplicates).');
+      const racedExisting = newRows.length - inserted;
+      return {
+        imported: confirmed, confirmed, inserted, updated: updated + Math.max(0, racedExisting), batches,
+        accountsCreated, accountsMatched: plan.totals.accountsMatched, serverConfirmed: true,
+        autoCategorized: newSrc.filter(i => plan.txRows[i].mapped).length,
+      };
+    }
+
+    // v1.5.0 bulk "mark older reviewed": returns the server-confirmed updated rows.
+    async markReviewedBefore(date) {
+      const hid = this.hid;
+      if (!hid) throw new Error('Not signed in to a household');
+      const { data, error } = await this.client.from('moneyline_transactions').update({ reviewed: true })
+        .eq('household_id', hid).lt('posted_on', date).eq('reviewed', false).eq('deleted', false).select('id');
+      if (error) throw error;
+      return { updated: (data || []).length, ids: (data || []).map(r => r.id) };
     }
 
     schedulePush(state, onDone) {

@@ -1,4 +1,4 @@
-// MoneyLine v1.4.0 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
+// MoneyLine v1.5.0 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
 (function () {
   'use strict';
   const KEY = 'moneyline.demo.v1';
@@ -20,6 +20,7 @@
   const cfg = window.MONEYLINE_CONFIG || {};
   const cloudReady = !!(cfg.supabaseUrl && cfg.supabaseAnonKey && window.supabase && window.MLCloud);
   let cloud = null;          // MLCloud.Cloud instance when configured
+  let booting = false;       // v1.5.0: true until the saved sign-in session has been checked (prevents imports landing in demo data)
   let live = false;          // true = signed in, showing shared household data
   let authUser = null, household = null, bootError = '', authMsg = '';
   let pullTimer = null;
@@ -91,8 +92,8 @@
     opts = opts || {};
     const tx = r.tx;
     const excluded = r.kind === 'transfer';
-    const label = r.kind === 'transfer' ? 'Transfer / card payment · excluded' : r.kind === 'income' ? (r.irregular ? 'Irregular income' : 'Paycheck') : r.kind === 'savings' ? ML.catName(r.category) : (r.category ? ML.catName(r.category) : 'Uncategorized') + (r.split ? ' · split' : '') + (r.oneOff ? ' · one-off' : '');
-    const amt = r.kind === 'income' || (r.kind === 'savings' && tx.amount > 0) ? '+' + money(Math.abs(r.amount), { cents: true }) : (excluded ? money(Math.abs(r.amount), { cents: true }) : '−' + money(r.amount, { cents: true }));
+    const label = r.kind === 'transfer' ? 'Transfer / card payment · excluded' : r.kind === 'income' ? (r.irregular ? 'Irregular income' : 'Paycheck') : r.kind === 'savings' ? ML.catName(r.category) : (r.category ? ML.catName(r.category) : 'Uncategorized') + (r.split ? ' · split' : '') + (r.oneOff ? ' · one-off' : '') + (r.refund ? ' · refund' : '');
+    const amt = r.kind === 'income' || (r.kind === 'savings' && tx.amount > 0) ? '+' + money(Math.abs(r.amount), { cents: true }) : (excluded ? money(Math.abs(r.amount), { cents: true }) : r.amount < 0 ? '+' + money(Math.abs(r.amount), { cents: true }) : '−' + money(r.amount, { cents: true }));
     return `<div class="tx ${excluded ? 'excluded' : ''}" data-tx="${esc(tx.id)}">
       <div class="ico">${catIcon(r)}</div>
       <div class="grow"><div class="m">${esc(r.merchant)}</div><div class="s">${fmtDate(r.date)} · ${esc(label)}${tx.pending ? ' · pending' : ''}</div></div>
@@ -293,6 +294,7 @@
       <section class="card" data-testid="review-queue">
         <h2>Review Queue <span class="hint">${queue.length} to review</span></h2>
         ${queue.length ? queue.map(reviewCard).join('') : '<div class="empty">All caught up ✓</div>'}
+        <div style="margin-top:10px"><button class="btn sec small" data-act="bulk-review-open" data-testid="bulk-review-open">Mark older reviewed…</button></div>
       </section>
       <section class="card">
         <h2>Transactions <span class="hint">${excludedCount} transfers excluded</span></h2>
@@ -395,13 +397,29 @@
   const typeLabel = t => ({ checking: 'Checking', savings: 'Savings', credit: 'Credit card', investment: 'Investment', loan: 'Loan', other: 'Other' }[t] || t);
   const shortDate = d => { const [y, m, dd] = d.split('-').map(Number); return new Date(Date.UTC(y, m - 1, dd)).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }); };
 
+  // v1.5.0: where would an import be written right now?
+  function importDestination() {
+    if (live && cloud && cloud.hid) return 'cloud';
+    if (booting) return 'checking';
+    return 'local';
+  }
+  function destinationBanner() {
+    const d = importDestination();
+    if (d === 'cloud') return '<div class="dest-banner cloud" data-testid="rm-destination" data-dest="cloud"><b>Destination: Shared Cloud Budget (Supabase)</b><span>Saved to your household budget and visible on both phones.</span></div>';
+    if (d === 'checking') return '<div class="dest-banner warn" data-testid="rm-destination" data-dest="checking"><b>Checking sign-in…</b><span>Please wait a moment before importing.</span></div>';
+    const why = forceDemo && authUser ? 'You are previewing demo data while signed in.' : (authUser ? 'You are signed in, but not connected to your household budget.' : 'You are not signed in.');
+    return '<div class="dest-banner warn" data-testid="rm-destination" data-dest="local"><b>Destination: Local Demo Mode (this device only — sign in first to sync to your shared budget)</b><span>' + esc(why) + ' Nothing imported here reaches Supabase.</span>' + (cloudReady && !forceDemo ? ' <button class="btn small" data-act="signin" data-testid="rm-dest-signin">Sign in</button>' : '') + (forceDemo && authUser ? ' <a class="btn small" href="./" data-testid="rm-dest-live">Back to live</a>' : '') + '</div>';
+  }
+
   function importSection() {
     return `
       <section class="card" data-testid="rm-import">
-        <h2>Import Rocket Money CSV <span class="hint">${live ? 'straight to your shared budget' : 'demo data (this device only)'}</span></h2>
+        <h2>Import Rocket Money CSV</h2>
+        ${destinationBanner()}
         <div class="note">Upload a Rocket Money transaction export. You'll see a preview of every account before anything is imported. Rows that overlap transactions already synced from your bank are skipped automatically, and re-uploading the same file won't create duplicates.${live ? '' : ' In demo mode the import stays in this browser.'} The file never leaves your device except to save into ${live ? 'your household budget' : 'demo data'}.</div>
         <input type="file" id="rmCsvFile" accept=".csv,text/csv,text/plain,*/*" hidden data-testid="rm-file">
         <div style="margin-top:10px"><button class="btn" data-act="rm-pick" data-testid="rm-pick">Choose CSV file</button></div>
+        <div style="margin-top:10px"><button class="btn sec small" data-act="bulk-review-open" data-testid="bulk-review-settings">Mark older transactions reviewed…</button></div>
       </section>`;
   }
 
@@ -411,16 +429,21 @@
     if (!imp) return;
     if (imp.summary) {
       const s = imp.summary;
+      const cloudSaved = !!s.serverConfirmed;
       openSheet(`<h2>Import complete<button class="close" data-act="rm-cancel">✕</button></h2>
+        ${destinationBanner()}
         <div class="imp-summary" data-testid="rm-summary">
-          <div class="stat"><div class="k">Imported</div><div class="v" data-testid="rm-sum-imported">${fmtN(s.imported)}</div></div>
+          <div class="stat"><div class="k">${cloudSaved ? 'Saved (server-confirmed)' : 'Imported (this device)'}</div><div class="v" data-testid="rm-sum-imported">${fmtN(s.imported)}</div></div>
+          <div class="stat"><div class="k">Newly inserted</div><div class="v" data-testid="rm-sum-inserted">${fmtN(s.inserted)}</div></div>
+          <div class="stat"><div class="k">Already present (updated)</div><div class="v" data-testid="rm-sum-updated">${fmtN(s.updated)}</div></div>
           <div class="stat"><div class="k">Overlap skipped</div><div class="v" data-testid="rm-sum-overlap">${fmtN(s.overlapSkipped)}</div></div>
           <div class="stat"><div class="k">Ignored skipped</div><div class="v" data-testid="rm-sum-ignored">${fmtN(s.ignoredSkipped)}</div></div>
           <div class="stat"><div class="k">Accounts matched</div><div class="v" data-testid="rm-sum-matched">${fmtN(s.accountsMatched)}</div></div>
-          <div class="stat"><div class="k">Accounts created</div><div class="v" data-testid="rm-sum-created">${fmtN(s.accountsCreated)}</div></div>
+          <div class="stat"><div class="k">Accounts created${cloudSaved ? ' (server-confirmed)' : ''}</div><div class="v" data-testid="rm-sum-created">${fmtN(s.accountsCreated)}</div></div>
+          <div class="stat"><div class="k">Auto-categorized (new rows)</div><div class="v" data-testid="rm-sum-auto">${fmtN(s.autoCategorized)}</div></div>
         </div>
-        ${s.updated ? `<div class="note" style="margin-top:8px">${fmtN(s.updated)} of the imported rows were already imported before and were refreshed (your categories and edits were kept).</div>` : ''}
-        <div class="note" style="margin-top:8px">${live ? 'Saved to your shared household budget.' : 'Saved to demo data on this device.'}</div>
+        ${s.updated ? `<div class="note" style="margin-top:8px">${fmtN(s.updated)} row${s.updated === 1 ? ' was' : 's were'} already imported before and ${s.updated === 1 ? 'was' : 'were'} refreshed (your categories and edits were kept).</div>` : ''}
+        <div class="note" style="margin-top:8px" data-testid="rm-sum-dest">${cloudSaved ? 'Supabase confirmed these rows are saved in your shared household budget.' : 'Saved to demo data on this device only — not in your shared budget.'}</div>
         <div style="margin-top:14px"><button class="btn" data-act="rm-cancel" data-testid="rm-done">Done</button></div>`, 'rm-import');
       return;
     }
@@ -438,13 +461,15 @@
       </label>`).join('');
     const pct = imp.progress && imp.progress.total ? Math.round(100 * imp.progress.done / imp.progress.total) : 0;
     openSheet(`<h2>Import Rocket Money CSV<button class="close" data-act="rm-cancel" ${imp.busy ? 'disabled' : ''}>✕</button></h2>
+      ${destinationBanner()}
       <div class="note" data-testid="rm-file-name">${esc(imp.fileName)} · ${fmtN(imp.parsed.rows.length)} rows · ${plan.accounts.length} account${plan.accounts.length === 1 ? '' : 's'}${t.invalid ? ' · ' + fmtN(t.invalid) + ' unreadable row' + (t.invalid === 1 ? '' : 's') + ' skipped' : ''}</div>
       <div class="toggle" style="margin-top:8px"><div><div>Skip rows marked Ignored From = everything</div><div class="d">Rows you hid in Rocket Money stay out of MoneyLine.</div></div><button class="switch ${imp.skipIgnored ? 'on' : ''}" data-act="rm-toggle-ignored" data-testid="rm-skip-ignored" role="switch" aria-checked="${imp.skipIgnored}" aria-label="Skip rows marked Ignored From = everything" ${imp.busy ? 'disabled' : ''}></button></div>
+      <div class="note" data-testid="rm-autocat" style="margin-top:8px"><b>${fmtN(t.autoCategorized)}</b> row${t.autoCategorized === 1 ? '' : 's'} will be auto-categorized from Rocket Money's Category · <b>${fmtN(t.uncategorized)}</b> left uncategorized for Review. Rows already imported keep your edits.</div>
       <div class="group">Accounts in this file</div>
       <div class="imp-list">${rows}</div>
       ${imp.error ? `<div class="demo-banner" data-testid="rm-error" style="margin-top:10px">Import failed: ${esc(imp.error)}</div>` : ''}
       ${imp.busy ? `<div class="imp-progress" data-testid="rm-progress"><div class="bar"><i style="width:${pct}%"></i></div><div class="note" data-testid="rm-progress-text">Importing ${fmtN(imp.progress ? imp.progress.done : 0)} / ${fmtN(imp.progress ? imp.progress.total : t.toImport)}...</div></div>` : ''}
-      <div style="display:flex;gap:8px;margin-top:14px"><button class="btn" data-act="rm-import" data-testid="rm-import-btn" ${imp.busy || !t.toImport ? 'disabled' : ''}>Import ${fmtN(t.toImport)} transaction${t.toImport === 1 ? '' : 's'}</button><button class="btn sec" data-act="rm-cancel" data-testid="rm-cancel" ${imp.busy ? 'disabled' : ''}>Cancel</button></div>`, 'rm-import');
+      <div style="display:flex;gap:8px;margin-top:14px"><button class="btn" data-act="rm-import" data-testid="rm-import-btn" ${imp.busy || !t.toImport || importDestination() === 'checking' ? 'disabled' : ''}>${importDestination() === 'cloud' ? 'Import' : 'Import to this device only:'} ${fmtN(t.toImport)} transaction${t.toImport === 1 ? '' : 's'}</button><button class="btn sec" data-act="rm-cancel" data-testid="rm-cancel" ${imp.busy ? 'disabled' : ''}>Cancel</button></div>`, 'rm-import');
   }
 
   async function onCsvPicked(file) {
@@ -463,32 +488,79 @@
     if (!imp || imp.busy) return;
     const plan = currentPlan();
     if (!plan.totals.toImport) return;
+    const dest = importDestination();
+    if (dest === 'checking') { imp.error = 'Still checking your sign-in. Please wait a moment and try again.'; renderImportSheet(); return; }
     imp.busy = true; imp.error = ''; imp.progress = { done: 0, total: plan.totals.toImport };
     renderImportSheet();
     try {
       let summary;
-      if (live && cloud) {
+      if (dest === 'cloud') {
         if (cloud.hasDirty()) await cloud.push(state); // save pending edits first so the refresh below can't lose them
         const res = await cloud.importRocketMoney(plan, (done, total) => { imp.progress = { done, total }; renderImportSheet(); });
-        const before = new Set(state.transactions.map(t => t.external_tx_id));
         const next = await cloud.pull(clone(state));
         next.today = todayLocal(); next.settings.theme = state.settings.theme;
         state = next; lastSnap = clone(state); cloud.saveCache(state);
-        const updated = plan.txRows.filter(r => before.has(r.external_tx_id)).length;
-        summary = { imported: res.imported, updated, overlapSkipped: plan.totals.overlapSkipped, ignoredSkipped: plan.totals.ignoredSkipped, accountsMatched: plan.totals.accountsMatched, accountsCreated: res.accountsCreated };
+        summary = { imported: res.confirmed, inserted: res.inserted, updated: res.updated, serverConfirmed: true, overlapSkipped: plan.totals.overlapSkipped, ignoredSkipped: plan.totals.ignoredSkipped, accountsMatched: plan.totals.accountsMatched, accountsCreated: res.accountsCreated, autoCategorized: plan.totals.autoCategorized, uncategorized: plan.totals.uncategorized };
       } else {
+        // Safety: never silently write to demo data if a sign-in session exists and we are not deliberately in demo preview.
+        if (cloud && !forceDemo) {
+          let u = null; try { u = await cloud.session(); } catch (e) {}
+          if (u) throw new Error('You are signed in, but MoneyLine is not connected to your shared budget right now. Nothing was imported. Reload the app (or sign in again) and retry.');
+        }
         const batches = MLImport.chunk(plan.txRows, MLImport.BATCH_SIZE);
         let done = 0;
         for (const b of batches) { done += b.length; imp.progress = { done, total: plan.txRows.length }; renderImportSheet(); await new Promise(r => setTimeout(r, 120)); }
         const res = MLImport.applyPlanLocal(state, plan);
         try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
-        summary = res;
+        summary = { ...res, serverConfirmed: false };
       }
       imp.busy = false; imp.summary = summary;
       render(); renderImportSheet();
     } catch (e) {
-      imp.busy = false; imp.error = e.message || String(e);
+      imp.busy = false; imp.error = (e && e.message) || String(e);
       renderImportSheet();
+    }
+  }
+
+
+  // ------------------------------------------------------------------ BULK MARK REVIEWED (v1.5.0)
+  let bulk = null; // { date, busy, error, done }
+  function bulkCount() { return ML.unreviewedBefore(state.transactions, bulk && bulk.date).length; }
+  function renderBulkSheet() {
+    if (!bulk) return;
+    const n = bulkCount();
+    const dest = live && cloud ? 'Shared Cloud Budget (Supabase)' : 'Local Demo Mode (this device only)';
+    openSheet(`<h2>Mark older reviewed<button class="close" data-act="bulk-review-cancel" ${bulk.busy ? 'disabled' : ''}>✕</button></h2>
+      <div class="note">Marks every unreviewed transaction dated before the chosen date as reviewed, so your Review queue stays focused on recent or unclear transactions. Categories are not changed.</div>
+      <div class="field" style="margin-top:10px"><label>Mark reviewed before</label><input type="date" id="bulkDate" data-testid="bulk-date" value="${esc(bulk.date)}" ${bulk.busy ? 'disabled' : ''}></div>
+      <div class="note" data-testid="bulk-count" style="margin-top:8px"><b>${fmtN(n)}</b> unreviewed transaction${n === 1 ? '' : 's'} before ${esc(bulk.date || '—')} · Destination: ${dest}</div>
+      ${bulk.error ? `<div class="demo-banner" data-testid="bulk-error" style="margin-top:10px">Could not update: ${esc(bulk.error)}</div>` : ''}
+      ${bulk.done != null ? `<div class="demo-banner" data-testid="bulk-done" style="margin-top:10px">Marked ${fmtN(bulk.done)} transaction${bulk.done === 1 ? '' : 's'} reviewed${live && cloud ? ' (confirmed by Supabase)' : ''}.</div>` : ''}
+      <div style="display:flex;gap:8px;margin-top:14px"><button class="btn" data-act="bulk-review-confirm" data-testid="bulk-confirm" ${bulk.busy || !n || !bulk.date ? 'disabled' : ''}>Mark ${fmtN(n)} transaction${n === 1 ? '' : 's'} reviewed</button><button class="btn sec" data-act="bulk-review-cancel" ${bulk.busy ? 'disabled' : ''}>Close</button></div>`, 'bulk-review');
+  }
+  async function confirmBulkReview() {
+    if (!bulk || bulk.busy || !bulk.date) return;
+    const date = bulk.date;
+    bulk.busy = true; bulk.error = ''; bulk.done = null; renderBulkSheet();
+    try {
+      let confirmed;
+      if (live && cloud) {
+        if (cloud.hasDirty()) await cloud.push(state);
+        const res = await cloud.markReviewedBefore(date);
+        confirmed = res.updated;
+        const ids = new Set(res.ids);
+        for (const t of state.transactions) if (ids.has(t.id) || (!t.deleted && !t.reviewed && t.date < date)) t.reviewed = true;
+        lastSnap = clone(state); cloud.saveCache(state);
+        try { const next = await cloud.pull(clone(state)); next.today = todayLocal(); next.settings.theme = state.settings.theme; state = next; lastSnap = clone(state); cloud.saveCache(state); } catch (e) {}
+      } else {
+        confirmed = ML.markReviewedBefore(state.transactions, date);
+        try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
+      }
+      bulk.busy = false; bulk.done = confirmed;
+      render(); renderBulkSheet();
+    } catch (e) {
+      bulk.busy = false; bulk.error = (e && e.message) || String(e);
+      renderBulkSheet();
     }
   }
 
@@ -536,7 +608,7 @@
         <div class="tx"><div class="ico">🔒</div><div class="grow"><div class="m">Bank sync: owned by Buffett</div><div class="s">Read-only Finance connector → MoneyLine's moneyline_* tables in your household.</div></div></div>
         ${cloudReady ? `<div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-act="signin">Sign in to shared budget</button>${forceDemo && authUser ? '<a class="btn sec" href="./" style="text-decoration:none">Back to live</a>' : ''}</div>` : ''}`}
       </section>
-      ${live ? `<section class="card"><div class="note">MoneyLine v1.4.0 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.4.0 · demo data</div></section>`}`;
+      ${live ? `<section class="card"><div class="note">MoneyLine v1.5.0 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.5.0 · demo data</div></section>`}`;
   }
 
   // ------------------------------------------------------------------ shell
@@ -675,6 +747,9 @@
       case 'rm-pick': { const f = $('#rmCsvFile'); if (f) { f.value = ''; f.click(); } return; }
       case 'rm-toggle-ignored': { if (imp && !imp.busy) { imp.skipIgnored = !imp.skipIgnored; renderImportSheet(); } return; }
       case 'rm-import': { runImport(); return; }
+      case 'bulk-review-open': { bulk = { date: ML.firstOfMonth(state.today || todayLocal()), busy: false, error: '', done: null }; renderBulkSheet(); return; }
+      case 'bulk-review-cancel': { if (bulk && bulk.busy) return; bulk = null; closeSheet(); return; }
+      case 'bulk-review-confirm': { confirmBulkReview(); return; }
       case 'rm-cancel': { if (imp && imp.busy) return; imp = null; closeSheet(); return; }
       case 'undo': { if (undoSnap) { state = JSON.parse(undoSnap); undoSnap = null; } $('#toast-root').innerHTML = ''; break; }
     }
@@ -697,6 +772,7 @@
     if (e.target.matches('[data-split-amt]')) { const tx = state.transactions.find(t => t._splitDraft); if (!tx) return; readSplitDraft(tx); updateSplitMeta(tx); }
   });
   document.addEventListener('change', e => {
+    if (e.target.id === 'bulkDate') { if (bulk && !bulk.busy) { bulk.date = e.target.value; bulk.done = null; bulk.error = ''; renderBulkSheet(); } return; }
     if (e.target.id === 'rmCsvFile') { const f = e.target.files && e.target.files[0]; onCsvPicked(f); return; }
     if (e.target.matches('[data-rm-acct]')) { if (imp && !imp.busy) { imp.selected[e.target.dataset.rmAcct] = e.target.checked; renderImportSheet(); } return; }
     if (e.target.matches('[data-split-cat]')) { const tx = state.transactions.find(t => t._splitDraft); if (tx) readSplitDraft(tx); return; }
@@ -787,12 +863,14 @@
   }
   async function boot() {
     if (!cloudReady) return;
-    try { cloud = new MLCloud.Cloud(cfg); } catch (e) { return; }
+    booting = true;
+    try { cloud = new MLCloud.Cloud(cfg); } catch (e) { booting = false; return; }
     cloud.onAuth((ev, user) => { if (ev === 'SIGNED_OUT' && live) leaveLive(); });
-    if (forceDemo) { try { authUser = await cloud.session(); } catch (e) {} render(); return; }
+    if (forceDemo) { try { authUser = await cloud.session(); } catch (e) {} booting = false; render(); return; }
     let user = null;
     try { user = await cloud.session(); } catch (e) {}
     if (user) await enterLive(user);
+    booting = false; if (imp && !imp.busy) renderImportSheet();
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshLive(false); });
     window.addEventListener('online', () => refreshLive(false));
     window.addEventListener('focus', () => refreshLive(false));

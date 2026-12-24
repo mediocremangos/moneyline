@@ -1,4 +1,4 @@
-// MoneyLine v1.4.0 — Rocket Money CSV import (pure logic, no DOM, no network).
+// MoneyLine v1.5.0 — Rocket Money CSV import (pure logic, no DOM, no network).
 // Works in the browser (window.MLImport) and in Node unit tests (module.exports).
 //
 // Rocket Money CSV sign convention: POSITIVE = money out, NEGATIVE = money in.
@@ -121,6 +121,80 @@
     return hex8(fnv(s, 0x811c9dc5)) + hex8(fnv(s, 0x9747b28c)) + hex8(fnv(s.length + '|' + s, 0x01000193 ^ 0x5bd1e995));
   }
 
+
+  // ------------------------------------------------------------ v1.5.0 Rocket Money Category -> MoneyLine category/bucket
+  // Keys are normalized (lowercase, "&" -> "and", punctuation collapsed). Lookup: exact normalized match, then the
+  // longest key contained as whole words. Unknown -> null (left uncategorized).
+  const M = (category, bucket, transferOverride) => ({ category, bucket, transferOverride: transferOverride || null });
+  const RM_CATEGORY_MAP = {
+    'groceries': M('groceries', 'needs'), 'grocery': M('groceries', 'needs'),
+    'dining and drinks': M('dining', 'wants'), 'dining': M('dining', 'wants'), 'restaurants': M('dining', 'wants'), 'restaurant': M('dining', 'wants'),
+    'coffee': M('dining', 'wants'), 'coffee shops': M('dining', 'wants'), 'fast food': M('dining', 'wants'), 'food and drink': M('dining', 'wants'),
+    'bars': M('dining', 'wants'), 'alcohol and bars': M('dining', 'wants'), 'takeout': M('dining', 'wants'), 'food delivery': M('dining', 'wants'),
+    'bills and utilities': M('utilities', 'needs'), 'utilities': M('utilities', 'needs'), 'phone': M('utilities', 'needs'), 'internet': M('utilities', 'needs'),
+    'internet and cable': M('utilities', 'needs'), 'cable': M('utilities', 'needs'), 'electric': M('utilities', 'needs'), 'gas and electric': M('utilities', 'needs'),
+    'water': M('utilities', 'needs'), 'trash': M('utilities', 'needs'), 'rent and utilities': M('utilities', 'needs'),
+    'auto and transport': M('fuel', 'needs'), 'gas': M('fuel', 'needs'), 'fuel': M('fuel', 'needs'), 'gas and fuel': M('fuel', 'needs'), 'automotive': M('fuel', 'needs'),
+    'car': M('fuel', 'needs'), 'transportation': M('fuel', 'needs'), 'parking': M('fuel', 'needs'), 'public transit': M('fuel', 'needs'), 'rideshare': M('fuel', 'needs'),
+    'auto maintenance': M('fuel', 'needs'), 'car maintenance': M('fuel', 'needs'),
+    'home': M('housing', 'needs'), 'mortgage and rent': M('housing', 'needs'), 'rent': M('housing', 'needs'), 'mortgage': M('housing', 'needs'),
+    'housing': M('housing', 'needs'), 'home improvement': M('housing', 'needs'), 'home maintenance': M('housing', 'needs'),
+    'health and wellness': M('medical', 'needs'), 'medical': M('medical', 'needs'), 'pharmacy': M('medical', 'needs'), 'doctor': M('medical', 'needs'),
+    'health': M('medical', 'needs'), 'healthcare': M('medical', 'needs'), 'dental': M('medical', 'needs'), 'fitness': M('medical', 'needs'),
+    'insurance': M('insurance', 'needs'), 'auto insurance': M('insurance', 'needs'), 'health insurance': M('insurance', 'needs'),
+    'subscriptions': M('subs', 'needs'), 'software and tech': M('subs', 'needs'), 'software': M('subs', 'needs'), 'streaming': M('subs', 'needs'),
+    'subscription': M('subs', 'needs'),
+    'loan payments': M('loans', 'needs'), 'loan payment': M('loans', 'needs'), 'loans': M('loans', 'needs'), 'student loan': M('loans', 'needs'),
+    'student loans': M('loans', 'needs'), 'personal loan': M('loans', 'needs'), 'auto loan': M('loans', 'needs'),
+    'kids': M('household', 'needs'), 'baby': M('household', 'needs'), 'pets': M('household', 'needs'), 'household': M('household', 'needs'),
+    'kids and baby': M('household', 'needs'), 'childcare': M('household', 'needs'), 'household and baby': M('household', 'needs'),
+    'pet supplies': M('household', 'needs'), 'home supplies': M('household', 'needs'),
+    'shopping': M('shopping', 'wants'), 'clothing': M('shopping', 'wants'), 'electronics': M('shopping', 'wants'), 'general merchandise': M('shopping', 'wants'),
+    'online shopping': M('shopping', 'wants'), 'amazon': M('shopping', 'wants'),
+    'entertainment and rec': M('hobbies', 'wants'), 'entertainment and recreation': M('hobbies', 'wants'), 'entertainment': M('hobbies', 'wants'),
+    'hobbies': M('hobbies', 'wants'), 'sports': M('hobbies', 'wants'), 'recreation': M('hobbies', 'wants'), 'outdoors': M('hobbies', 'wants'),
+    'travel and vacation': M('travel', 'wants'), 'travel': M('travel', 'wants'), 'vacation': M('travel', 'wants'), 'flights': M('travel', 'wants'), 'hotels': M('travel', 'wants'),
+    'gifts and donations': M('gifts', 'wants'), 'gifts': M('gifts', 'wants'), 'donations': M('gifts', 'wants'), 'charity': M('gifts', 'wants'), 'giving': M('gifts', 'wants'),
+    'personal care': M('shopping', 'wants'), 'beauty': M('shopping', 'wants'),
+    'one offs': M('oneoffs', 'wants'), 'one off': M('oneoffs', 'wants'), 'oneoffs': M('oneoffs', 'wants'),
+    'savings': M('core_savings', 'savings'), 'investments': M('core_savings', 'savings'), 'investment': M('core_savings', 'savings'),
+    'savings and investments': M('core_savings', 'savings'), 'investing': M('core_savings', 'savings'), 'retirement': M('core_savings', 'savings'),
+    'income': M('paycheck', 'income'), 'paycheck': M('paycheck', 'income'), 'salary': M('paycheck', 'income'), 'paychecks': M('paycheck', 'income'), 'wages': M('paycheck', 'income'),
+    'other income': M('other_income', 'income'), 'interest': M('other_income', 'income'), 'refunds': M('other_income', 'income'), 'bonus': M('other_income', 'income'),
+    'side hustle': M('other_income', 'income'),
+    'credit card payment': M('transfer', 'transfer', 'transfer'), 'credit card payments': M('transfer', 'transfer', 'transfer'),
+    'internal transfers': M('transfer', 'transfer', 'transfer'), 'internal transfer': M('transfer', 'transfer', 'transfer'),
+    'transfer': M('transfer', 'transfer', 'transfer'), 'transfers': M('transfer', 'transfer', 'transfer'), 'account transfer': M('transfer', 'transfer', 'transfer'),
+    'card payment': M('transfer', 'transfer', 'transfer'),
+  };
+  const normCat = s => String(s == null ? '' : s).toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const RM_KEYS_BY_LEN = Object.keys(RM_CATEGORY_MAP).sort((a, b) => b.length - a.length);
+  const escapeRe = k => k.replace(/[.*+?^()|[\]\\]/g, '\\$&').split('').join('');
+  // Returns { category, bucket, transferOverride } or null when unmapped.
+  function mapRocketCategory(cat) {
+    const n = normCat(cat);
+    if (!n || n === 'uncategorized' || n === 'other') return null;
+    if (RM_CATEGORY_MAP[n]) return { ...RM_CATEGORY_MAP[n] };
+    const raw = String(cat || '').trim();
+    if (/^food_and_drink_groceries/i.test(raw)) return M('groceries', 'needs');
+    if (/^transfer_(in|out)|^loan_payments_credit_card_payment/i.test(raw)) return M('transfer', 'transfer', 'transfer');
+    if (/^income/i.test(raw)) return M('paycheck', 'income');
+    if (/^rent_and_utilities/i.test(raw)) return M('utilities', 'needs');
+    if (/^medical/i.test(raw)) return M('medical', 'needs');
+    if (/^transportation/i.test(raw)) return M('fuel', 'needs');
+    if (/^loan_payments/i.test(raw)) return M('loans', 'needs');
+    if (/^food_and_drink/i.test(raw)) return M('dining', 'wants');
+    if (/^entertainment/i.test(raw)) return M('hobbies', 'wants');
+    if (/^(general_merchandise|personal_care)/i.test(raw)) return M('shopping', 'wants');
+    if (/^travel/i.test(raw)) return M('travel', 'wants');
+    for (const k of RM_KEYS_BY_LEN) {
+      if (k.length < 4) continue;
+      const re = new RegExp('(^| )' + escapeRe(k) + '( |$)');
+      if (re.test(n)) return { ...RM_CATEGORY_MAP[k] };
+    }
+    return null;
+  }
+
   // ------------------------------------------------------------ parse Rocket Money export
   function parseRocketMoney(text) {
     const table = parseCsv(text);
@@ -159,6 +233,7 @@
         line: k + 1, accountKey: acctKey, posted_on: posted, merchant, description: desc || name || custom,
         amount, amount_cents: amountCents, occurrence,
         plaid_category: get(r, 'Category').trim() || null,
+        mapped: mapRocketCategory(get(r, 'Category').trim()),
         ignoredEverything: get(r, 'Ignored From').trim().toLowerCase() === 'everything',
         external_tx_id: RM_PREFIX + txHash(acctKey, posted, amountCents, normText(name || custom), normText(desc), occurrence),
       });
@@ -252,6 +327,8 @@
         accountsMatched: accounts.filter(a => a.selected && a.matched && a.toImport > 0).length,
         accountsCreated: newAccounts.length,
         invalid: parsed.skippedInvalid || 0,
+        autoCategorized: txRows.filter(r => r.mapped).length,
+        uncategorized: txRows.filter(r => !r.mapped).length,
       },
     };
   }
@@ -267,12 +344,23 @@
   function accountDbRows(plan, hid) {
     return plan.newAccounts.map(a => ({ household_id: hid, external_acct_id: a.external_acct_id, name: a.name, type: a.type, mask: a.mask }));
   }
-  // DB rows for transactions: ONLY bank/import columns.
+  // DB rows for transactions: ONLY bank/import columns (used for rows that already exist, so user edits are kept).
   function txDbRows(rows, hid, acctIdByKey, plan) {
     return rows.map(r => {
       const a = plan.accounts.find(x => x.key === r.accountKey);
       const account_id = r.targetAccountId || acctIdByKey[a.externalAcctId] || null;
       return { household_id: hid, account_id, external_tx_id: r.external_tx_id, posted_on: r.posted_on, merchant: r.merchant, description: r.description || null, amount: r.amount, pending: false, plaid_category: r.plaid_category };
+    });
+  }
+
+  // v1.5.0: rows for BRAND-NEW rm: transactions: bank/import columns plus the auto-mapped category/bucket
+  // (and transfer_override = 'transfer' when Rocket Money called it a transfer / card payment).
+  const TX_NEW_COLUMNS = TX_IMPORT_COLUMNS.concat(['category', 'bucket', 'transfer_override']);
+  function txDbRowsNew(rows, hid, acctIdByKey, plan) {
+    const base = txDbRows(rows, hid, acctIdByKey, plan);
+    return base.map((b, i) => {
+      const m = rows[i].mapped || null;
+      return { ...b, category: m ? m.category : null, bucket: m ? m.bucket : null, transfer_override: m && m.transferOverride ? m.transferOverride : null };
     });
   }
 
@@ -296,12 +384,15 @@
         Object.assign(ex, { account_id: r.account_id, date: r.posted_on, merchant: r.merchant, description: r.description, amount: r.amount, pending: false, plaid_category: r.plaid_category });
         updated++;
       } else {
-        const t = { id: r.external_tx_id, external_tx_id: r.external_tx_id, account_id: r.account_id, date: r.posted_on, merchant: r.merchant, description: r.description, amount: r.amount, pending: false, plaid_category: r.plaid_category, category: null, bucket: null, splits: null, oneOff: false, irregular: false, reviewed: false, deleted: false };
+        const src = plan.txRows.find(x => x.external_tx_id === r.external_tx_id);
+        const m = src && src.mapped;
+        const t = { id: r.external_tx_id, external_tx_id: r.external_tx_id, account_id: r.account_id, date: r.posted_on, merchant: r.merchant, description: r.description, amount: r.amount, pending: false, plaid_category: r.plaid_category, category: m ? m.category : null, bucket: m ? m.bucket : null, splits: null, oneOff: false, irregular: false, reviewed: false, deleted: false };
+        if (m && m.transferOverride) t.transferOverride = m.transferOverride;
         state.transactions.push(t); byExt.set(t.external_tx_id, t); inserted++;
       }
     }
-    return { imported: inserted + updated, inserted, updated, overlapSkipped: plan.totals.overlapSkipped, ignoredSkipped: plan.totals.ignoredSkipped, accountsMatched: plan.totals.accountsMatched, accountsCreated: created };
+    return { imported: inserted + updated, inserted, updated, serverConfirmed: false, overlapSkipped: plan.totals.overlapSkipped, ignoredSkipped: plan.totals.ignoredSkipped, accountsMatched: plan.totals.accountsMatched, accountsCreated: created, autoCategorized: plan.totals.autoCategorized, uncategorized: plan.totals.uncategorized };
   }
 
-  return { RM_PREFIX, ACCT_PREFIX, BATCH_SIZE, COLUMNS, TX_IMPORT_COLUMNS, ACCT_IMPORT_COLUMNS, parseCsv, parseAmount, parseDate, mapAccountType, accountSlug, last4, txHash, parseRocketMoney, matchAccount, earliestLiveDate, buildPlan, chunk, accountDbRows, txDbRows, applyPlanLocal };
+  return { RM_PREFIX, ACCT_PREFIX, BATCH_SIZE, COLUMNS, TX_IMPORT_COLUMNS, TX_NEW_COLUMNS, ACCT_IMPORT_COLUMNS, RM_CATEGORY_MAP, mapRocketCategory, normCat, parseCsv, parseAmount, parseDate, mapAccountType, accountSlug, last4, txHash, parseRocketMoney, matchAccount, earliestLiveDate, buildPlan, chunk, accountDbRows, txDbRows, txDbRowsNew, applyPlanLocal };
 });
