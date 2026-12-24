@@ -1,0 +1,17 @@
+{
+  "name": "MoneyLine",
+  "short_name": "MoneyLine",
+  "description": "Shared household budget: Safe to Spend, Needs / Wants / Savings, Level Goals and month-over-month trends.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f4efe6",
+  "theme_color": "#f4efe6",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/logo-crepe.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

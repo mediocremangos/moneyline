@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en" data-theme="crepe">
+<head>
+<meta charset="utf-8">
+<title>MoneyLine</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f4efe6">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="icons/logo-crepe.svg">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="MoneyLine">
+<script>
+// Warm earthy middle-ground. Theme: crepe (Crepe & Timber, default), timberline, ledger, saddle. ?theme= overrides for previews.
+(function () {
+  var t = 'crepe';
+  try { var sv = localStorage.getItem('moneyline.theme.v1'); if (sv) t = sv; else { var s = JSON.parse(localStorage.getItem('moneyline.demo.v1') || '{}'); if (s.settings && s.settings.theme && s.settings.theme !== 'timberline') t = s.settings.theme; } } catch (e) {}
+  var q = new URLSearchParams(location.search).get('theme'); if (q) t = q;
+  var legacy = { alpine: 'timberline', ember: 'saddle', river: 'ledger' }; if (legacy[t]) t = legacy[t];
+  if (['timberline', 'ledger', 'saddle', 'crepe'].indexOf(t) < 0) t = 'crepe';
+  document.documentElement.setAttribute('data-theme', t);
+})();
+</script>
+<link rel="stylesheet" href="css/app.css">
+<script src="config.js"></script>
+<script src="js/vendor/supabase.js"></script>
+</head>
+<body>
+<div id="app"></div>
+<div id="sheet-root"></div>
+<div id="toast-root"></div>
+<script src="js/logic.js"></script>
+<script src="js/mock.js"></script>
+<script src="js/cloud.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

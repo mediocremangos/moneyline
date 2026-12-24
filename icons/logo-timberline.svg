@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3a342c"/><stop offset="1" stop-color="#26231e"/></linearGradient></defs>
+<rect width="512" height="512" rx="112" fill="url(#bg)"/>
+<rect x="14" y="14" width="484" height="484" rx="100" fill="none" stroke="#9c7c4e" stroke-width="4" opacity=".35"/>
+<!-- $ coin perched like the sun above the ridge -->
+<circle cx="392" cy="116" r="50" fill="#c8a46e"/>
+<circle cx="392" cy="116" r="39" fill="none" stroke="#9c7c4e" stroke-width="4" opacity=".7"/>
+<text x="392" y="135" text-anchor="middle" font-family="Georgia, 'Times New Roman', serif" font-weight="700" font-size="62" fill="#2a241d">$</text>
+<!-- mountain body -->
+<path d="M44 396 L170 200 L236 294 L326 146 L468 396 Z" fill="#2b3a2f"/>
+<!-- ridgeline = upward trend line -->
+<path d="M44 396 L170 200 L236 294 L326 146 L468 396" fill="none" stroke="#4f9a70" stroke-width="22" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M298 172 L326 146 L354 172 L340 166 L326 178 L312 166 Z" fill="#f0e8da" opacity=".9"/>
+<path d="M96 428 L416 428" stroke="#4a433a" stroke-width="10" stroke-linecap="round"/>
+</svg>
