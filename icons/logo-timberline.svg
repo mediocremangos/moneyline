@@ -1,5 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="512" height="512">
-<!-- MoneyLine v1.3.1 icon: geometric crêpe-ivory ML mountain-peak monogram on warm espresso -->
+<!-- MoneyLine v1.3.3 icon: crêpe-ivory ML mountain-peak monogram with matching inset crêpe border on warm espresso -->
 <rect width="1024" height="1024" fill="#332920"/>
+<rect x="54" y="54" width="916" height="916" rx="185" ry="185" fill="none" stroke="#f4efe6" stroke-width="38"/>
 <polygon points="616,299 516,455 419,312 283,599 245,687 230,728 248,709 311,631 429,467 507,583 594,452 594,648 771,648 771,586 659,586 659,369" fill="#f4efe6"/>
 </svg>
