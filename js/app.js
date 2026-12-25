@@ -1,4 +1,4 @@
-// MoneyLine v1.5.3 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
+// MoneyLine v1.5.4 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
 (function () {
   'use strict';
   const KEY = 'moneyline.demo.v1';
@@ -37,15 +37,33 @@
     return MLMock.build();
   }
   let lastSnap = null;
+  // v1.5.4: skip all save work (dirty diff, clone, localStorage write) when nothing changed.
+  let lastSavedJson = null, pendingWrite = null, writeTimer = null;
+  function flushWrites() {
+    clearTimeout(writeTimer); writeTimer = null;
+    if (!pendingWrite) return;
+    const [key, json] = pendingWrite; pendingWrite = null;
+    try { localStorage.setItem(key, json); } catch (e) {}
+  }
+  function queueWrite(key, json) {
+    // Written synchronously so a reload right after a tap never loses the change.
+    pendingWrite = [key, json];
+    flushWrites();
+  }
+  window.addEventListener('pagehide', flushWrites);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushWrites(); });
   function save() {
+    const json = JSON.stringify(state);
+    if (json === lastSavedJson) return;
+    lastSavedJson = json;
     if (live && cloud) {
       cloud.markDirty(lastSnap || state, state);
-      cloud.saveCache(state);
-      lastSnap = clone(state);
+      queueWrite(cloud.cacheKey(), json);
+      lastSnap = JSON.parse(json);
       cloud.schedulePush(state, updateSyncBadge);
       return;
     }
-    try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {}
+    queueWrite(KEY, json);
   }
   function updateSyncBadge() { const b = document.querySelector('[data-testid=sync-badge]'); if (b) b.outerHTML = syncBadge(); }
   function syncBadge() {
@@ -279,8 +297,9 @@
   }
 
   // ------------------------------------------------------------------ ACTIVITY
-  function renderActivity() {
-    const queue = ML.reviewQueue(state);
+  const REVIEW_PAGE = 30;
+  let reviewShown = REVIEW_PAGE;
+  function txListHtml() {
     const { rows } = ML.effectiveRows(state);
     const q = actSearch.trim().toLowerCase();
     let list = rows.filter(r => {
@@ -290,17 +309,27 @@
     }).filter(r => !q || (r.merchant + ' ' + ML.catName(r.category)).toLowerCase().includes(q));
     list.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
     const excludedCount = rows.filter(r => r.kind === 'transfer').length;
+    return list.length ? list.slice(0, 120).map(r => txRow(r, { override: true })).join('') : live && !state.transactions.some(t => !t.deleted) ? '<div class="empty" data-testid="tx-empty-live">Connected—waiting for @Buffett\'s first Finance sync</div>' : '<div class="empty">No transactions match.</div>';
+  }
+
+  function renderActivity() {
+    const queue = ML.reviewQueue(state);
+    const shown = queue.slice(0, reviewShown);
+    const remaining = queue.length - shown.length;
+    const excludedCount = ML.effectiveRows(state).rows.filter(r => r.kind === 'transfer').length;
     return `
       <section class="card" data-testid="review-queue">
         <h2>Review Queue <span class="hint">${queue.length} to review</span></h2>
-        ${queue.length ? queue.map(reviewCard).join('') : '<div class="empty">All caught up ✓</div>'}
+        <div class="note" data-testid="review-window" style="margin:-4px 0 10px">Showing the last 2 months (older history stays saved)</div>
+        ${queue.length ? shown.map(reviewCard).join('') : '<div class="empty">All caught up ✓</div>'}
+        ${remaining > 0 ? `<button class="btn sec small" data-act="review-more" data-testid="review-more" style="width:100%;margin-bottom:8px">Show more (${remaining} remaining)</button>` : ''}
         <div style="margin-top:10px"><button class="btn sec small" data-act="bulk-review-open" data-testid="bulk-review-open">Mark older reviewed…</button></div>
       </section>
       <section class="card">
         <h2>Transactions <span class="hint">${excludedCount} transfers excluded</span></h2>
         <input type="search" id="txSearch" placeholder="Search merchant or category" value="${esc(actSearch)}" style="margin-bottom:10px">
         <div class="pills">${[['all', 'All'], ['needs', 'Needs'], ['wants', 'Wants'], ['savings', 'Savings'], ['transfers', 'Transfers (Excluded)']].map(([k, n]) => `<button class="pill ${actFilter === k ? 'on' : ''}" data-act="filter" data-filter="${k}">${n}</button>`).join('')}</div>
-        <div data-testid="tx-list">${list.length ? list.slice(0, 120).map(r => txRow(r, { override: true })).join('') : live && !state.transactions.some(t => !t.deleted) ? '<div class="empty" data-testid="tx-empty-live">Connected—waiting for @Buffett\'s first Finance sync</div>' : '<div class="empty">No transactions match.</div>'}</div>
+        <div data-testid="tx-list">${txListHtml()}</div>
       </section>`;
   }
 
@@ -431,7 +460,13 @@
       </section>`;
   }
 
-  const currentPlan = () => MLImport.buildPlan(imp.parsed, state, { skipIgnored: imp.skipIgnored, selected: imp.selected });
+  // v1.5.4: the phone only holds the last 12 months, so in live mode overlap cutoffs use the full server history index.
+  const currentPlan = () => MLImport.buildPlan(imp.parsed, imp.overlapTx ? { accounts: state.accounts, transactions: imp.overlapTx } : state, { skipIgnored: imp.skipIgnored, selected: imp.selected });
+  async function loadOverlapIndex() {
+    if (!live || !cloud || importDestination() !== 'cloud') return;
+    try { imp.overlapTx = await cloud.overlapIndex(); imp.overlapError = ''; }
+    catch (e) { imp.overlapTx = null; imp.overlapError = 'Could not check older history for overlap: ' + (e.message || e); }
+  }
 
   function renderImportSheet() {
     if (!imp) return;
@@ -477,7 +512,7 @@
       <div class="imp-list">${rows}</div>
       ${imp.error ? `<div class="demo-banner" data-testid="rm-error" style="margin-top:10px">Import failed: ${esc(imp.error)}</div>` : ''}
       ${imp.busy ? `<div class="imp-progress" data-testid="rm-progress"><div class="bar"><i style="width:${pct}%"></i></div><div class="note" data-testid="rm-progress-text">Importing ${fmtN(imp.progress ? imp.progress.done : 0)} / ${fmtN(imp.progress ? imp.progress.total : t.toImport)}...</div></div>` : ''}
-      <div style="display:flex;gap:8px;margin-top:14px"><button class="btn" data-act="rm-import" data-testid="rm-import-btn" ${imp.busy || !t.toImport || importDestination() === 'checking' ? 'disabled' : ''}>${importDestination() === 'cloud' ? 'Import' : 'Import to this device only:'} ${fmtN(t.toImport)} transaction${t.toImport === 1 ? '' : 's'}</button><button class="btn sec" data-act="rm-cancel" data-testid="rm-cancel" ${imp.busy ? 'disabled' : ''}>Cancel</button></div>`, 'rm-import');
+      <div style="display:flex;gap:8px;margin-top:14px"><button class="btn" data-act="rm-import" data-testid="rm-import-btn" ${imp.busy || !t.toImport || importDestination() === 'checking' || (importDestination() === 'cloud' && !imp.overlapTx) ? 'disabled' : ''}>${importDestination() === 'cloud' ? 'Import' : 'Import to this device only:'} ${fmtN(t.toImport)} transaction${t.toImport === 1 ? '' : 's'}</button><button class="btn sec" data-act="rm-cancel" data-testid="rm-cancel" ${imp.busy ? 'disabled' : ''}>Cancel</button></div>`, 'rm-import');
   }
 
   async function onCsvPicked(file) {
@@ -489,14 +524,19 @@
       if (!parsed.rows.length) { toast('No transactions found in that CSV.'); return; }
       imp = { parsed, fileName: file.name || 'export.csv', skipIgnored: true, selected: {}, busy: false, progress: null, summary: null, error: '' };
       renderImportSheet();
+      if (live && cloud) { await loadOverlapIndex(); renderImportSheet(); }
     } catch (e) { toast('Could not read that file: ' + (e.message || e)); }
   }
 
   async function runImport() {
     if (!imp || imp.busy) return;
+    const dest = importDestination();
+    if (dest === 'cloud' && !imp.overlapTx) {
+      await loadOverlapIndex();
+      if (!imp.overlapTx) { imp.error = (imp.overlapError || 'Could not check older history for overlap.') + ' Nothing was imported.'; renderImportSheet(); return; }
+    }
     const plan = currentPlan();
     if (!plan.totals.toImport) return;
-    const dest = importDestination();
     if (dest === 'checking') { imp.error = 'Still checking your sign-in. Please wait a moment and try again.'; renderImportSheet(); return; }
     imp.busy = true; imp.error = ''; imp.progress = { done: 0, total: plan.totals.toImport };
     renderImportSheet();
@@ -616,7 +656,7 @@
         <div class="tx"><div class="ico">🔒</div><div class="grow"><div class="m">Bank sync: owned by Buffett</div><div class="s">Read-only Finance connector → MoneyLine's moneyline_* tables in your household.</div></div></div>
         ${cloudReady ? `<div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-act="signin">Sign in to shared budget</button>${forceDemo && authUser ? '<a class="btn sec" href="./" style="text-decoration:none">Back to live</a>' : ''}</div>` : ''}`}
       </section>
-      ${live ? `<section class="card"><div class="note">MoneyLine v1.5.3 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.5.3 · demo data</div></section>`}`;
+      ${live ? `<section class="card"><div class="note">MoneyLine v1.5.4 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.5.4 · demo data</div></section>`}`;
   }
 
   // ------------------------------------------------------------------ shell
@@ -630,6 +670,10 @@
   const TABS = [['home', 'Home'], ['levels', 'Levels'], ['activity', 'Review'], ['trends', 'Trends'], ['settings', 'Settings']];
 
   function render() {
+    ML.beginPass();
+    try { renderNow(); } finally { ML.endPass(); }
+  }
+  function renderNow() {
     const themeId = document.documentElement.getAttribute('data-theme');
     const theme = (THEMES[themeId] && THEMES[themeId].logo) || themeId;
     const body = { home: renderHome, levels: renderLevels, activity: renderActivity, trends: renderTrends, settings: renderSettings }[tab] || renderHome;
@@ -665,7 +709,8 @@
     if (el.tagName === 'A') e.preventDefault();
     const id = el.dataset.id;
     switch (act) {
-      case 'tab': tab = el.dataset.tab; window.scrollTo(0, 0); break;
+      case 'tab': tab = el.dataset.tab; if (tab === 'activity') reviewShown = REVIEW_PAGE; window.scrollTo(0, 0); render(); return;
+      case 'review-more': reviewShown += REVIEW_PAGE; render(); return;
       case 'drill': if (el.dataset.bucket === 'income') openIncomeDrill(); else openDrill(el.dataset.bucket); return;
       case 'close-sheet': case 'sheet-back': if (imp && imp.busy) return; imp = null; closeSheet(); return;
       case 'peel-toggle': { const s = el.dataset.src; state.settings.peel[s] = !state.settings.peel[s]; break; }
@@ -704,7 +749,7 @@
         if (j < 0 || j >= list.length) return;
         const a = list[i].position; list[i].position = list[j].position; list[j].position = a; break;
       }
-      case 'filter': actFilter = el.dataset.filter; break;
+      case 'filter': actFilter = el.dataset.filter; render(); return;
       case 'rq-cat': {
         snapshot(); const tx = txById(id), cat = el.dataset.cat, c = ML.CAT[cat];
         if (!tx || !c) return;
@@ -745,8 +790,8 @@
         if (pair) { const other = txById(pair.a === id ? pair.b : pair.a); if (other) other.transferOverride = tx.transferOverride; }
         save(); render(); toast(currently ? 'Now counted in totals' : 'Excluded as transfer', true); return;
       }
-      case 'range': trendRange = Number(el.dataset.n); break;
-      case 'roll': rollN = Number(el.dataset.n); break;
+      case 'range': trendRange = Number(el.dataset.n); render(); return;
+      case 'roll': rollN = Number(el.dataset.n); render(); return;
       case 'flag': { const r = state.recurring.find(x => x.id === id); r.flagged = !r.flagged; break; }
       case 'theme': { state.settings.theme = el.dataset.themeId; try { localStorage.setItem(THEME_KEY, el.dataset.themeId); } catch (e) {} if (qTheme) history.replaceState(null, '', location.pathname + location.search.replace(/([?&])theme=[^&]*&?/, '$1').replace(/[?&]$/, '')); applyTheme(state.settings.theme); break; }
       case 'del-rule': { if (live) { const r = state.rules.find(x => x.id === id); if (r) r.deleted = true; } else state.rules = state.rules.filter(r => r.id !== id); break; }
@@ -779,7 +824,13 @@
   }
 
   document.addEventListener('input', e => {
-    if (e.target.id === 'txSearch') { actSearch = e.target.value; const pos = e.target.selectionStart; render(); const s = $('#txSearch'); s.focus(); s.setSelectionRange(pos, pos); }
+    if (e.target.id === 'txSearch') {
+      // v1.5.4: typing only updates the transactions list, not the whole Review queue.
+      actSearch = e.target.value;
+      const list = $('[data-testid=tx-list]');
+      if (list) { ML.beginPass(); try { list.innerHTML = txListHtml(); } finally { ML.endPass(); } }
+      return;
+    }
     if (e.target.matches('[data-split-amt]')) { const tx = state.transactions.find(t => t._splitDraft); if (!tx) return; readSplitDraft(tx); updateSplitMeta(tx); }
   });
   document.addEventListener('change', e => {

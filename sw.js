@@ -1,16 +1,16 @@
-// MoneyLine service worker (v1.5.3): precache the app shell fresh from the network (bypassing the browser HTTP cache),
+// MoneyLine service worker (v1.5.4): precache the app shell fresh from the network (bypassing the browser HTTP cache),
 // network-first for page navigations so an online open always gets the latest index.html, cache-first + revalidate for assets.
-const VERSION = 'moneyline-v1.5.3';
+const VERSION = 'moneyline-v1.5.4';
 const SHELL = [
-  './', 'index.html', 'manifest.webmanifest', 'manifest.webmanifest?v=1.5.3', 'config.js', 'css/app.css',
+  './', 'index.html', 'manifest.webmanifest', 'manifest.webmanifest?v=1.5.4', 'config.js', 'css/app.css',
   'js/logic.js', 'js/mock.js', 'js/import-csv.js', 'js/cloud.js', 'js/vendor/supabase.js', 'js/app.js',
   'icons/logo-ml2.svg', 'icons/icon-ml2-192.png', 'icons/icon-ml2-512.png', 'icons/icon-ml2-maskable-512.png', 'icons/apple-touch-icon-ml2.png',
   'icons/logo-ml.svg', 'icons/icon-ml-192.png', 'icons/icon-ml-512.png', 'icons/icon-ml-maskable-512.png', 'icons/apple-touch-icon-ml.png',
   'icons/logo-timberline.svg', 'icons/logo-ledger.svg', 'icons/logo-saddle.svg', 'icons/logo-crepe.svg',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable-512.png', 'icons/apple-touch-icon.png',
-  // versioned URLs referenced by index.html (?v=1.5.3) so the app still loads styled and working offline
-  'css/app.css?v=1.5.3', 'config.js?v=1.5.3', 'js/vendor/supabase.js?v=1.5.3', 'js/logic.js?v=1.5.3',
-  'js/mock.js?v=1.5.3', 'js/import-csv.js?v=1.5.3', 'js/cloud.js?v=1.5.3', 'js/app.js?v=1.5.3',
+  // versioned URLs referenced by index.html (?v=1.5.4) so the app still loads styled and working offline
+  'css/app.css?v=1.5.4', 'config.js?v=1.5.4', 'js/vendor/supabase.js?v=1.5.4', 'js/logic.js?v=1.5.4',
+  'js/mock.js?v=1.5.4', 'js/import-csv.js?v=1.5.4', 'js/cloud.js?v=1.5.4', 'js/app.js?v=1.5.4',
 ];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => Promise.all(SHELL.map(async u => {

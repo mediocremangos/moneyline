@@ -4,6 +4,14 @@
   'use strict';
   const TABLES = ['settings', 'accounts', 'transactions', 'rules', 'goals', 'recurring'];
   const PAGE_SIZE = 1000, MAX_PAGES = 50, PUSH_CHUNK = 500; // v1.5.3 pagination (PostgREST default max-rows is 1,000)
+  // v1.5.4: the phone only loads the last 12 calendar months of transactions (1st of the month 11 months before today).
+  // Older raw history stays untouched in Supabase for Buffett.
+  function historyCutoff(today) {
+    const d = today || new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Boise' }).format(new Date());
+    let y = Number(d.slice(0, 4)), m = Number(d.slice(5, 7)) - 11;
+    while (m <= 0) { m += 12; y -= 1; }
+    return y + '-' + String(m).padStart(2, '0') + '-01';
+  }
   const PULL_ORDER = {
     transactions: [['posted_on', false], ['id', true]],
     accounts: [['id', true]], rules: [['id', true]], goals: [['id', true]], recurring: [['id', true]],
@@ -94,11 +102,12 @@
 
     // v1.5.3: Supabase/PostgREST silently caps an unpaginated select at 1,000 rows. Fetch every page of PAGE_SIZE rows
     // with a deterministic order until a short page arrives (safety cap MAX_PAGES pages).
-    async fetchAll(table, hid, orders) {
+    async fetchAll(table, hid, orders, since) {
       const out = [];
       for (let page = 0; page < MAX_PAGES; page++) {
         const from = page * PAGE_SIZE;
         let q = this.client.from(table).select('*').eq('household_id', hid);
+        if (since) q = q.gte(since.col, since.value);
         for (const [col, asc] of orders) q = q.order(col, { ascending: asc });
         const { data, error } = await q.range(from, from + PAGE_SIZE - 1);
         if (error) throw error;
@@ -113,7 +122,7 @@
       const hid = this.hid;
       const res = await Promise.all([
         this.client.from('moneyline_settings').select('*').eq('household_id', hid).maybeSingle(),
-        ...['accounts', 'transactions', 'rules', 'goals', 'recurring'].map(t => this.fetchAll('moneyline_' + t, hid, PULL_ORDER[t])),
+        ...['accounts', 'transactions', 'rules', 'goals', 'recurring'].map(t => this.fetchAll('moneyline_' + t, hid, PULL_ORDER[t], t === 'transactions' ? { col: 'posted_on', value: historyCutoff(state && state.today) } : null)),
       ]);
       if (res[0].error) throw res[0].error;
       const dirty = this.meta.dirty || {};
@@ -168,6 +177,24 @@
         dirty[t] = [];
       }
       this.saveMeta();
+    }
+
+    // v1.5.4: overlap detection needs the earliest live (non-CSV) date per account across ALL history, including rows
+    // older than the 12-month window the phone loads. Read-only, paginated; never writes or deletes anything.
+    async overlapIndex() {
+      const hid = this.hid;
+      if (!hid) throw new Error('Not signed in to a household');
+      const out = [];
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const from = page * PAGE_SIZE;
+        const { data, error } = await this.client.from('moneyline_transactions').select('account_id, posted_on, external_tx_id, deleted')
+          .eq('household_id', hid).order('id', { ascending: true }).range(from, from + PAGE_SIZE - 1);
+        if (error) throw error;
+        const rows = data || [];
+        for (const r of rows) out.push({ account_id: r.account_id, date: r.posted_on, external_tx_id: r.external_tx_id, deleted: !!r.deleted });
+        if (rows.length < PAGE_SIZE) return out;
+      }
+      throw new Error('Reading transaction history for overlap check stopped after ' + MAX_PAGES + ' pages.');
     }
 
     // v1.5.0 Rocket Money CSV import: writes straight from the browser to Supabase with the signed-in user's client.
@@ -278,5 +305,5 @@
     unsubscribe() { if (this.channel) { this.client.removeChannel(this.channel); this.channel = null; } }
   }
 
-  window.MLCloud = { Cloud, emptyLiveState, uuid, isUuid };
+  window.MLCloud = { Cloud, emptyLiveState, uuid, isUuid, historyCutoff };
 })();

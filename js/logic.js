@@ -174,6 +174,27 @@
   }
   const firstOfMonth = today => String(today || '').slice(0, 7) + '-01';
 
+  // v1.5.4: money leaving checking for investing / HSA (e.g. "USAA TO FIDELITY", "FIDELITY HSA", Plaid TRANSFER_OUT_INVESTMENT*)
+  // is a savings contribution even when the investment account itself is not synced.
+  const INVEST_OUT_KEYWORDS = /(fidelity|vanguard|schwab|robinhood|betterment|wealthfront|brokerage|\bhsa\b|\bira\b|\broth\b|401\s?k)/i;
+  function isInvestmentOutflow(tx) {
+    if (!(tx.amount < 0)) return false;
+    if (/^\s*TRANSFER_OUT_INVESTMENT/i.test(String(plaidCat(tx) || ''))) return true;
+    return INVEST_OUT_KEYWORDS.test(text(tx));
+  }
+  // The user explicitly put this row somewhere other than savings (category, bucket, or a merchant rule).
+  function explicitNonSavings(tx, rule) {
+    const cat = tx.category || null;
+    if (cat && CAT[cat] && CAT[cat].bucket !== 'savings') return true;
+    if (tx.bucket && tx.bucket !== 'savings') return true;
+    if (!cat && !tx.bucket && rule) {
+      const rc = rule.category || null;
+      const rb = rc && CAT[rc] ? CAT[rc].bucket : rule.bucket;
+      if (rb && rb !== 'savings') return true;
+    }
+    return false;
+  }
+
   // Savings-account side of a transfer = money moved to savings/investing (counted in the Savings bucket, not spending).
   function isSavingsMove(tx, accountsById) {
     const acct = accountsById[tx.account_id];
@@ -197,7 +218,18 @@
   // ---------------------------------------------------------------- effective transaction view
   // Produces one "row" per transaction (or per split part): { tx, category, bucket, kind, amount (positive spend), oneOff, ... }
   // kind: 'income' | 'spending' | 'savings' | 'transfer'
+  // v1.5.4: within one render pass, compute the effective rows once and reuse them (monthSummary, reviewQueue,
+  // trends and rollingByCategory all need them). Outside a pass nothing is cached, so results are never stale.
+  let passCache = null;
+  function beginPass() { passCache = new Map(); }
+  function endPass() { passCache = null; }
   function effectiveRows(state) {
+    if (passCache && passCache.has(state)) return passCache.get(state);
+    const res = computeEffectiveRows(state);
+    if (passCache) passCache.set(state, res);
+    return res;
+  }
+  function computeEffectiveRows(state) {
     const accountsById = Object.fromEntries(state.accounts.map(a => [a.id, a]));
     const det = detectTransfers(state.transactions, { windowDays: state.settings.transferWindowDays || 5, accountsById });
     const rows = [];
@@ -216,6 +248,21 @@
         const category = (tx.category === 'core_savings' || tx.category === 'goal_contrib') ? tx.category : 'core_savings';
         rows.push({ ...base, kind: 'savings', bucket: 'savings', category, amount: Math.abs(tx.amount), oneOff: !!tx.oneOff });
         continue;
+      }
+      {
+        // v1.5.4: checking outflow to investing / HSA counts as core savings, unless the user marked it a transfer or
+        // categorized it elsewhere, or it is paired with the inflow on a synced savings/investment account (that side counts).
+        const acct0 = accountsById[tx.account_id];
+        const fromChecking = !acct0 || acct0.type === 'checking';
+        if (fromChecking && tx.amount < 0 && !(tx.splits && tx.splits.length) && tx.transferOverride !== 'transfer' && isInvestmentOutflow(tx) && !explicitNonSavings(tx, rule)) {
+          const partner = partnerOf[tx.id];
+          const pAcct = partner && accountsById[partner.account_id];
+          const pairedWithLanding = !!partner && !partner.deleted && partner.amount > 0 && !!pAcct && (pAcct.type === 'savings' || pAcct.type === 'investment');
+          if (!pairedWithLanding) {
+            rows.push({ ...base, kind: 'savings', bucket: 'savings', category: 'core_savings', amount: -tx.amount, oneOff: !!tx.oneOff, auto: true });
+            continue;
+          }
+        }
       }
       if (isTransfer(tx, det)) {
         // Money arriving in a savings/investment account from checking is a savings contribution.
@@ -284,9 +331,9 @@
   }
 
   // ---------------------------------------------------------------- monthly summary
-  function monthSummary(state, ym, today) {
+  function monthSummary(state, ym, today, pre) {
     today = today || state.today;
-    const { rows, det } = effectiveRows(state);
+    const { rows, det } = pre || effectiveRows(state);
     const mr = rows.filter(r => r.month === ym);
     const steady = steadyMonthlyIncome(state.settings.pay);
     const caps = state.settings.caps || {};
@@ -414,7 +461,11 @@
     for (const t of state.transactions) { if (t.deleted) continue; const m = normMerchant(t.merchant); (seen[m] = seen[m] || []).push(t); }
     return seen;
   }
-  function reviewQueue(state) {
+  // v1.5.4: Review only shows transactions from the 1st of the previous month forward (last 2 calendar months).
+  function reviewWindowStart(today) { return addMonths(monthOf(today), -1) + '-01'; }
+  function reviewQueue(state, opts) {
+    opts = opts || {};
+    const since = opts.since === undefined ? reviewWindowStart(state.today) : opts.since;
     const { rows } = effectiveRows(state);
     const threshold = state.settings.largeThreshold || 250;
     const hist = merchantHistory(state);
@@ -423,6 +474,7 @@
     const out = [];
     for (const tx of state.transactions) {
       if (tx.deleted || tx.reviewed) continue;
+      if (since && tx.date < since) continue;
       const rs = byTx[tx.id] || [];
       if (!rs.length || rs.every(r => r.kind === 'transfer')) continue;
       const reasons = [];
@@ -441,7 +493,8 @@
   // ---------------------------------------------------------------- trends
   function trends(state, monthsBack) {
     const cur = monthOf(state.today), out = [];
-    for (let i = monthsBack - 1; i >= 0; i--) { const ym = addMonths(cur, -i); const s = monthSummary(state, ym); out.push({ ym, income: s.income, spending: s.trueSpending, savings: s.savings, savingsRate: s.savingsRate, before: s.netBeforeInvesting, after: s.netAfterInvesting, cats: s.cats, complete: s.prog.complete }); }
+    const pre = effectiveRows(state);
+    for (let i = monthsBack - 1; i >= 0; i--) { const ym = addMonths(cur, -i); const s = monthSummary(state, ym, undefined, pre); out.push({ ym, income: s.income, spending: s.trueSpending, savings: s.savings, savingsRate: s.savingsRate, before: s.netBeforeInvesting, after: s.netAfterInvesting, cats: s.cats, complete: s.prog.complete }); }
     return out;
   }
   // Rolling averages by category over the last n COMPLETE months, compared with the n months before (creep).
@@ -452,7 +505,11 @@
     const hasData = ym => state.transactions.some(t => !t.deleted && monthOf(t.date) === ym);
     const withData = complete.filter(hasData);   // ignore months before the history starts
     const recent = withData.slice(0, n), prior = withData.slice(n, 2 * n);
-    const avg = (months, id) => months.length ? r2(months.reduce((s, ym) => s + (monthSummary(state, ym).cats[id] || { actual: 0 }).actual, 0) / months.length) : 0;
+    // v1.5.4: compute each month's summary once and reuse it for every category.
+    const pre = effectiveRows(state);
+    const summaries = new Map();
+    const summaryOf = ym => { if (!summaries.has(ym)) summaries.set(ym, monthSummary(state, ym, undefined, pre)); return summaries.get(ym); };
+    const avg = (months, id) => months.length ? r2(months.reduce((s, ym) => s + (summaryOf(ym).cats[id] || { actual: 0 }).actual, 0) / months.length) : 0;
     return CATEGORIES.filter(c => c.bucket === 'needs' || c.bucket === 'wants').map(c => {
       const a = avg(recent, c.id), p = prior.length ? avg(prior, c.id) : null;
       const cap = Number((state.settings.caps || {})[c.id]) || 0;
@@ -463,6 +520,6 @@
 
   return { CATEGORIES, CAT, BUCKETS, catName, ymd, addDays, daysBetween, daysInMonth, addMonths, monthLabel, monthOf, r2, fmtMoney,
     steadyMonthlyIncome, paydaysInMonth, paycheckPlan, TRANSFER_KEYWORDS, detectTransfers, isTransfer, isTransferCategory, unreviewedBefore, markReviewedBefore, firstOfMonth, ruleMatches, findRule, normMerchant,
-    effectiveRows, bucketTargets, coreFloor, monthProgress, pacing, monthSummary, bucketDrilldown, peelOff, levelGoals, sortGoals, applyPeel, reviewQueue,
+    effectiveRows, bucketTargets, coreFloor, monthProgress, pacing, monthSummary, bucketDrilldown, peelOff, levelGoals, sortGoals, applyPeel, reviewQueue, reviewWindowStart, beginPass, endPass,
     trends, rollingByCategory };
 });
