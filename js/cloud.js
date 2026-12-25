@@ -3,6 +3,11 @@
 (function () {
   'use strict';
   const TABLES = ['settings', 'accounts', 'transactions', 'rules', 'goals', 'recurring'];
+  const PAGE_SIZE = 1000, MAX_PAGES = 50, PUSH_CHUNK = 500; // v1.5.3 pagination (PostgREST default max-rows is 1,000)
+  const PULL_ORDER = {
+    transactions: [['posted_on', false], ['id', true]],
+    accounts: [['id', true]], rules: [['id', true]], goals: [['id', true]], recurring: [['id', true]],
+  };
   const num = v => (v == null ? null : Number(v));
   const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
   const stable = o => JSON.stringify(Object.keys(o).filter(k => !k.startsWith('_')).sort().map(k => [k, o[k]]));
@@ -87,13 +92,30 @@
       return { id: data[0].household_id, name: data[0].households && data[0].households.name, displayName: data[0].display_name, members: (mem || []).map(m => m.display_name) };
     }
 
+    // v1.5.3: Supabase/PostgREST silently caps an unpaginated select at 1,000 rows. Fetch every page of PAGE_SIZE rows
+    // with a deterministic order until a short page arrives (safety cap MAX_PAGES pages).
+    async fetchAll(table, hid, orders) {
+      const out = [];
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const from = page * PAGE_SIZE;
+        let q = this.client.from(table).select('*').eq('household_id', hid);
+        for (const [col, asc] of orders) q = q.order(col, { ascending: asc });
+        const { data, error } = await q.range(from, from + PAGE_SIZE - 1);
+        if (error) throw error;
+        const rows = data || [];
+        out.push(...rows);
+        if (rows.length < PAGE_SIZE) return out;
+      }
+      throw new Error('Loading ' + table + ' stopped after ' + MAX_PAGES + ' pages (' + out.length + ' rows). Please contact support.');
+    }
+
     async pull(state) {
       const hid = this.hid;
       const res = await Promise.all([
         this.client.from('moneyline_settings').select('*').eq('household_id', hid).maybeSingle(),
-        ...['accounts', 'transactions', 'rules', 'goals', 'recurring'].map(t => this.client.from('moneyline_' + t).select('*').eq('household_id', hid)),
+        ...['accounts', 'transactions', 'rules', 'goals', 'recurring'].map(t => this.fetchAll('moneyline_' + t, hid, PULL_ORDER[t])),
       ]);
-      for (const r of res) if (r.error) throw r.error;
+      if (res[0].error) throw res[0].error;
       const dirty = this.meta.dirty || {};
       const s = state;
       // settings
@@ -103,7 +125,7 @@
       }
       ['accounts', 'transactions', 'rules', 'goals', 'recurring'].forEach((t, i) => {
         const d = new Set(dirty[t] || []);
-        const remote = res[i + 1].data.map(M[t].from);
+        const remote = res[i + 1].map(M[t].from);
         const keepLocal = (s[t] || []).filter(x => d.has(x.id));
         const ids = new Set(keepLocal.map(x => x.id));
         s[t] = remote.filter(x => !ids.has(x.id)).concat(keepLocal);
@@ -138,8 +160,9 @@
         const ids = dirty[t] || [];
         if (!ids.length) continue;
         const rows = (state[t] || []).filter(x => ids.includes(x.id)).map(x => M[t].to(x, hid));
-        if (rows.length) {
-          const { error } = await this.client.from('moneyline_' + t).upsert(rows, { onConflict: 'id' });
+        // v1.5.3: send large dirty batches in chunks so one huge upsert can't fail or time out.
+        for (let i = 0; i < rows.length; i += PUSH_CHUNK) {
+          const { error } = await this.client.from('moneyline_' + t).upsert(rows.slice(i, i + PUSH_CHUNK), { onConflict: 'id' });
           if (error) throw error;
         }
         dirty[t] = [];
@@ -162,16 +185,16 @@
       const fail = (step, error) => { const e = new Error(step + ': ' + (error.message || String(error)) + (error.code ? ' [' + error.code + ']' : '') + (error.details ? ' - ' + error.details : '') + (error.hint ? ' (' + error.hint + ')' : '')); e.cause = error; return e; };
 
       // accounts
-      const { data: before, error: berr } = await this.client.from('moneyline_accounts').select('id, external_acct_id').eq('household_id', hid);
-      if (berr) throw fail('Reading accounts failed', berr);
+      let before;
+      try { before = await this.fetchAll('moneyline_accounts', hid, PULL_ORDER.accounts); } catch (berr) { throw fail('Reading accounts failed', berr); }
       const hadExt = new Set((before || []).map(a => a.external_acct_id));
       const acctRows = I.accountDbRows(plan, hid);
       if (acctRows.length) {
         const { error } = await this.client.from('moneyline_accounts').upsert(acctRows, { onConflict: 'household_id,external_acct_id', ignoreDuplicates: true });
         if (error) throw fail('Saving new accounts failed', error);
       }
-      const { data: accts, error: aerr } = await this.client.from('moneyline_accounts').select('id, external_acct_id').eq('household_id', hid);
-      if (aerr) throw fail('Reading accounts failed', aerr);
+      let accts;
+      try { accts = await this.fetchAll('moneyline_accounts', hid, PULL_ORDER.accounts); } catch (aerr) { throw fail('Reading accounts failed', aerr); }
       const acctIdByExt = Object.fromEntries((accts || []).map(a => [a.external_acct_id, a.id]));
       const accountsCreated = acctRows.filter(a => !hadExt.has(a.external_acct_id) && acctIdByExt[a.external_acct_id]).length;
       const accountsMissing = acctRows.filter(a => !acctIdByExt[a.external_acct_id]).length;
@@ -229,10 +252,11 @@
     async markReviewedBefore(date) {
       const hid = this.hid;
       if (!hid) throw new Error('Not signed in to a household');
-      const { data, error } = await this.client.from('moneyline_transactions').update({ reviewed: true })
+      const { data, error, count } = await this.client.from('moneyline_transactions').update({ reviewed: true }, { count: 'exact' })
         .eq('household_id', hid).lt('posted_on', date).eq('reviewed', false).eq('deleted', false).select('id');
       if (error) throw error;
-      return { updated: (data || []).length, ids: (data || []).map(r => r.id) };
+      // v1.5.3: the returned rows are capped at 1,000 by PostgREST; the exact count is the true number updated.
+      return { updated: typeof count === 'number' ? count : (data || []).length, ids: (data || []).map(r => r.id) };
     }
 
     schedulePush(state, onDone) {
