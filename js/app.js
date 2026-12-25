@@ -1,4 +1,4 @@
-// MoneyLine v1.5.1 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
+// MoneyLine v1.5.2 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
 (function () {
   'use strict';
   const KEY = 'moneyline.demo.v1';
@@ -312,9 +312,8 @@
         <div class="grow" style="min-width:0"><div class="m" style="font-weight:650">${esc(tx.merchant)}</div><div class="s note">${fmtDate(tx.date)} · ${esc(acctName(tx.account_id))}${tx.pending ? ' · pending' : ''}</div></div>
         <div class="a num" style="margin-left:auto;font-weight:700">−${money(-tx.amount, { cents: true })}</div></div>
       <div class="reasons">${q.reasons.map(x => `<span class="tag ${x === 'Large' ? 'warn' : ''}">${x}</span>`).join('')}${split ? '<span class="tag">Split ' + tx.splits.map(s => ML.catName(s.category)).join(' + ') + '</span>' : ''}${tx.category ? '<span class="tag">Suggested: ' + esc(ML.catName(tx.category)) + '</span>' : ''}${r.ruled ? '<span class="tag">Rule: ' + esc(ML.catName(r.category)) + '</span>' : ''}</div>
-      <div class="seg">${['needs', 'wants', 'savings'].map(b => `<button data-act="rq-bucket" data-id="${esc(tx.id)}" data-bucket="${b}" class="${tx._pickBucket === b ? 'on' : ''}">${bucketName(b)}</button>`).join('')}</div>
-      ${tx._pickBucket ? `<div class="catgrid">${ML.CATEGORIES.filter(c => c.bucket === tx._pickBucket).map(c => `<button data-act="rq-cat" data-id="${esc(tx.id)}" data-cat="${c.id}">${esc(c.name)}</button>`).join('')}</div>
-      <label class="check"><input type="checkbox" data-always="${esc(tx.id)}" checked> Always apply to “${esc(tx.merchant)}”</label>` : ''}
+      <select class="rq-cat" data-rq-cat="${esc(tx.id)}" data-testid="rq-cat" aria-label="Category for ${esc(tx.merchant)}">${reviewCategoryOptions(tx, r)}</select>
+      ${split ? '' : `<label class="check"><input type="checkbox" data-always="${esc(tx.id)}" checked> Always apply to “${esc(tx.merchant)}”</label>`}
       <div class="actions">
         ${split ? `<button class="btn small" data-act="rq-confirm-split" data-id="${esc(tx.id)}">✓ Keep split</button>` : ''}
         <button class="btn sec small" data-act="rq-split" data-id="${esc(tx.id)}">Split</button>
@@ -323,6 +322,15 @@
         <button class="btn sec small" data-act="rq-ok" data-id="${esc(tx.id)}">Looks right</button>
       </div>
     </div>`;
+  }
+
+  // v1.5.2: one compact grouped dropdown per Review item (Needs / Wants / Savings / Income / Transfer).
+  // The current category (explicit, or from a merchant rule) is preselected; picking any option assigns it.
+  function reviewCategoryOptions(tx, r) {
+    const cur = tx.category || (r && r.ruled ? r.category : null) || '';
+    const groups = [['needs', 'Needs'], ['wants', 'Wants'], ['savings', 'Savings'], ['income', 'Income'], ['transfer', 'Transfer']];
+    return `<option value="" ${cur ? '' : 'selected'} disabled>Choose category…</option>` + groups.map(([b, label]) =>
+      `<optgroup label="${label}">${ML.CATEGORIES.filter(c => c.bucket === b).map(c => `<option value="${c.id}" ${c.id === cur ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</optgroup>`).join('');
   }
 
   function splitForm(tx) {
@@ -608,7 +616,7 @@
         <div class="tx"><div class="ico">🔒</div><div class="grow"><div class="m">Bank sync: owned by Buffett</div><div class="s">Read-only Finance connector → MoneyLine's moneyline_* tables in your household.</div></div></div>
         ${cloudReady ? `<div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-act="signin">Sign in to shared budget</button>${forceDemo && authUser ? '<a class="btn sec" href="./" style="text-decoration:none">Back to live</a>' : ''}</div>` : ''}`}
       </section>
-      ${live ? `<section class="card"><div class="note">MoneyLine v1.5.1 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.5.1 · demo data</div></section>`}`;
+      ${live ? `<section class="card"><div class="note">MoneyLine v1.5.2 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.5.2 · demo data</div></section>`}`;
   }
 
   // ------------------------------------------------------------------ shell
@@ -697,17 +705,20 @@
         const a = list[i].position; list[i].position = list[j].position; list[j].position = a; break;
       }
       case 'filter': actFilter = el.dataset.filter; break;
-      case 'rq-bucket': { const tx = txById(id); tx._pickBucket = tx._pickBucket === el.dataset.bucket ? null : el.dataset.bucket; break; }
       case 'rq-cat': {
         snapshot(); const tx = txById(id), cat = el.dataset.cat, c = ML.CAT[cat];
-        tx.category = cat; tx.splits = null; tx.reviewed = true; tx._pickBucket = null;
+        if (!tx || !c) return;
+        if (cat === 'transfer') { tx.transferOverride = 'transfer'; tx.reviewed = true; tx._pickBucket = null; save(); render(); toast('Marked as transfer — excluded from totals', true); return; }
+        tx.category = cat; tx.bucket = c.bucket; tx.splits = null; tx.reviewed = true; tx._pickBucket = null;
+        if (tx.transferOverride === 'transfer') tx.transferOverride = 'not_transfer';
+        if (c.bucket === 'income') tx.irregular = cat === 'other_income';
         const always = document.querySelector(`[data-always="${CSS.escape(id)}"]`);
         let msg = tx.merchant + ' → ' + c.name;
         if (always && always.checked) {
           const pattern = ML.normMerchant(tx.merchant);
           if (!state.rules.some(r => !r.deleted && r.pattern === pattern)) { const old = state.rules.find(r => r.deleted && r.pattern === pattern); if (old) Object.assign(old, { deleted: false, category: cat, bucket: c.bucket }); else state.rules.push({ id: newId() || 'rule-' + Date.now(), pattern, match: 'contains', category: cat, bucket: c.bucket }); }
           // apply to other unreviewed charges from the same merchant
-          for (const t of state.transactions) if (t.id !== tx.id && !t.reviewed && ML.normMerchant(t.merchant).includes(pattern)) { t.category = cat; t.reviewed = true; }
+          for (const t of state.transactions) if (t.id !== tx.id && !t.reviewed && ML.normMerchant(t.merchant).includes(pattern)) { t.category = cat; t.bucket = c.bucket; t.reviewed = true; }
           msg += ' · rule saved';
         }
         save(); render(); toast(msg, true); return;
@@ -772,6 +783,11 @@
     if (e.target.matches('[data-split-amt]')) { const tx = state.transactions.find(t => t._splitDraft); if (!tx) return; readSplitDraft(tx); updateSplitMeta(tx); }
   });
   document.addEventListener('change', e => {
+    if (e.target.matches('[data-rq-cat]')) {
+      const cat = e.target.value; if (!cat) return;
+      const b = document.createElement('button'); b.hidden = true; b.dataset.act = 'rq-cat'; b.dataset.id = e.target.dataset.rqCat; b.dataset.cat = cat;
+      document.body.appendChild(b); b.click(); b.remove(); return;
+    }
     if (e.target.id === 'bulkDate') { if (bulk && !bulk.busy) { bulk.date = e.target.value; bulk.done = null; bulk.error = ''; renderBulkSheet(); } return; }
     if (e.target.id === 'rmCsvFile') { const f = e.target.files && e.target.files[0]; onCsvPicked(f); return; }
     if (e.target.matches('[data-rm-acct]')) { if (imp && !imp.busy) { imp.selected[e.target.dataset.rmAcct] = e.target.checked; renderImportSheet(); } return; }

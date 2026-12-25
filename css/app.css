@@ -277,3 +277,7 @@ a.btn { display:inline-flex; align-items:center; }
 .dest-banner span { color:var(--muted); font-size:12.5px; }
 .dest-banner.warn { border-color:#c08d60; background:rgba(192,141,96,.14); }
 .dest-banner .btn.small { align-self:flex-start; margin-top:6px; }
+
+/* v1.5.2 Review category dropdown: one compact grouped select per item (16px avoids iPhone zoom-on-focus) */
+.rq select.rq-cat { width:100%; margin-top:8px; padding:9px 12px; font-size:16px; font-weight:600; background:var(--surface2); border:1px solid var(--line); border-radius:10px; }
+.rq .check { margin-top:8px; }
