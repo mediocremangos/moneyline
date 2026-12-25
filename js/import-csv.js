@@ -1,4 +1,4 @@
-// MoneyLine v1.5.0 — Rocket Money CSV import (pure logic, no DOM, no network).
+// MoneyLine v1.5.1 — Rocket Money CSV import (pure logic, no DOM, no network).
 // Works in the browser (window.MLImport) and in Node unit tests (module.exports).
 //
 // Rocket Money CSV sign convention: POSITIVE = money out, NEGATIVE = money in.
@@ -249,6 +249,31 @@
     let n = 0; for (const w of A) if (B.has(w)) n++;
     return n / Math.min(A.size, B.size);
   }
+  // v1.5.1: fuzzy name match for maskless accounts (wallets such as Venmo / PayPal / Cash App have no last-4).
+  // Normalize: lowercase, strip punctuation, drop noise words (profile, account, acct, wallet, card, balance, inc, llc).
+  const NAME_NOISE = new Set(['profile', 'account', 'acct', 'wallet', 'card', 'balance', 'inc', 'llc', 'the', 'demo']);
+  // Generic product words never identify an institution on their own ("Chase Checking" vs "Wells Fargo Checking").
+  const GENERIC_NAME_WORDS = new Set(['checking', 'savings', 'saving', 'credit', 'debit', 'bank', 'personal', 'joint', 'money', 'market', 'rewards', 'cash', 'plus', 'premier', 'total', 'everyday', 'student', 'business']);
+  const nameTokens = s => normText(s).normalize('NFKD').replace(/[^a-z0-9 ]+/g, ' ').split(' ').filter(w => w && !NAME_NOISE.has(w));
+  function fuzzyNameMatch(a, b) {
+    const A = nameTokens(a), B = nameTokens(b);
+    if (!A.length || !B.length) return false;
+    const sa = A.join(' '), sb = B.join(' ');
+    if (sa === sb) return true;
+    const [shortT, longT] = A.length <= B.length ? [A, B] : [B, A];
+    const [shortS, longS] = sa.length <= sb.length ? [sa, sb] : [sb, sa];
+    const distinctive = shortT.some(w => !GENERIC_NAME_WORDS.has(w) && w.length > 1);
+    if (!distinctive) return false;
+    // Whole-word prefix / substring containment ("paypal" in "paypal balance", "venmo personal" in "venmo personal profile").
+    if ((' ' + longS + ' ').includes(' ' + shortS + ' ')) return true;
+    // High token overlap: every token of the shorter name appears in the longer one.
+    const L = new Set(longT);
+    return shortT.every(w => L.has(w));
+  }
+  // Maskless wallet-ish accounts may be typed differently across sources (other vs checking).
+  const WALLETISH = new Set(['other', 'checking', 'wallet']);
+  const walletTypeOk = (a, b) => a === b || (WALLETISH.has(a || 'other') && WALLETISH.has(b || 'other'));
+
   // Returns { account, reason } or null.
   function matchAccount(csvAcct, existing) {
     existing = (existing || []).filter(a => !a.deleted);
@@ -267,8 +292,16 @@
       if (nameSim >= 0.5) { score += 2; why.push('name'); }
       const instSim = csvAcct.institution ? similarity(csvAcct.institution, a.name) : 0;
       if (instSim >= 0.5) { score += 1; why.push('institution'); }
-      // Accept: same mask plus at least one of type/name/institution agreeing; or (no masks) same type + strong name match.
-      const accept = maskEq ? (typeEq || nameSim >= 0.5 || instSim >= 0.5) : (!csvAcct.mask || !am) && typeEq && nameSim >= 0.5;
+      // Accept: same mask plus at least one of type/name/institution agreeing; or (no masks) compatible type + fuzzy name match.
+      let accept = maskEq && (typeEq || nameSim >= 0.5 || instSim >= 0.5);
+      // v1.5.1: when either side has no last-4 (wallets such as Venmo / PayPal / Cash App), match on the normalized,
+      // noise-stripped name instead of raw token overlap, so "Venmo Personal Profile" finds "Venmo Personal" even when one
+      // side is typed other and the other checking, while "Chase Checking" no longer merges with "Wells Fargo Checking".
+      if (!accept && !maskEq && (!csvAcct.mask || !am) && walletTypeOk(a.type, csvAcct.type)) {
+        const fuzzy = fuzzyNameMatch(csvAcct.name, a.name)
+          || (!!csvAcct.institution && fuzzyNameMatch(csvAcct.institution + ' ' + csvAcct.name, a.name));
+        if (fuzzy) { accept = true; score += 2; if (!why.includes('name')) why.push('name'); }
+      }
       if (!accept) continue;
       if (!best || score > best.score) best = { account: a, score, reason: why.join(', ') };
     }

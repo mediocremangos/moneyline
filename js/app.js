@@ -1,4 +1,4 @@
-// MoneyLine v1.5.0 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
+// MoneyLine v1.5.1 — demo mode (mock data, signed out or ?demo=1) + live shared household sync via Supabase when signed in.
 (function () {
   'use strict';
   const KEY = 'moneyline.demo.v1';
@@ -608,7 +608,7 @@
         <div class="tx"><div class="ico">🔒</div><div class="grow"><div class="m">Bank sync: owned by Buffett</div><div class="s">Read-only Finance connector → MoneyLine's moneyline_* tables in your household.</div></div></div>
         ${cloudReady ? `<div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-act="signin">Sign in to shared budget</button>${forceDemo && authUser ? '<a class="btn sec" href="./" style="text-decoration:none">Back to live</a>' : ''}</div>` : ''}`}
       </section>
-      ${live ? `<section class="card"><div class="note">MoneyLine v1.5.0 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.5.0 · demo data</div></section>`}`;
+      ${live ? `<section class="card"><div class="note">MoneyLine v1.5.1 · shared household sync</div></section>` : `<section class="card"><button class="btn sec" data-act="reset">Reset demo data</button><div class="note" style="margin-top:8px">MoneyLine v1.5.1 · demo data</div></section>`}`;
   }
 
   // ------------------------------------------------------------------ shell

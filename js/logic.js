@@ -148,9 +148,15 @@
   }
   const plaidCat = t => t.plaid_category != null ? t.plaid_category : t.plaidCategory;
 
+  // v1.5.1: a row the user explicitly categorized as savings (bucket 'savings' or category core_savings / goal_contrib)
+  // is a savings contribution even when it looks like a transfer (TRANSFER_OUT_* tag, "transfer" keyword, matched pair).
+  // Only an explicit transferOverride = 'transfer' turns it back into a transfer. Keep aligned with moneyline_monthly_rollup.
+  const isExplicitSavings = tx => tx.bucket === 'savings' || tx.category === 'core_savings' || tx.category === 'goal_contrib';
+
   function isTransfer(tx, det) {
     if (tx.transferOverride === 'transfer') return true;
     if (tx.transferOverride === 'not_transfer') return false;
+    if (isExplicitSavings(tx)) return false;
     if (det && det.ids.has(tx.id)) return true;
     return isTransferCategory(plaidCat(tx)) || tx.category === 'transfer' || tx.bucket === 'transfer';
   }
@@ -195,16 +201,28 @@
     const accountsById = Object.fromEntries(state.accounts.map(a => [a.id, a]));
     const det = detectTransfers(state.transactions, { windowDays: state.settings.transferWindowDays || 5, accountsById });
     const rows = [];
+    const txById = Object.fromEntries(state.transactions.map(t => [t.id, t]));
+    const partnerOf = {};
+    for (const p of det.pairs) { partnerOf[p.a] = txById[p.b]; partnerOf[p.b] = txById[p.a]; }
+    // v1.5.1: the savings/investment landing side of a matched pair is normally the side counted as savings. If the OTHER side
+    // is explicitly categorized as savings (and so counted as savings itself), the landing side is excluded instead, so the
+    // move is counted once.
+    const partnerCountedAsSavings = tx => { const o = partnerOf[tx.id]; return !!o && !o.deleted && o.transferOverride !== 'transfer' && isExplicitSavings(o); };
     for (const tx of state.transactions) {
       if (tx.deleted) continue;
       const rule = findRule(state.rules, tx);
       const base = { tx, id: tx.id, date: tx.date, month: monthOf(tx.date), merchant: tx.merchant || tx.description || 'Unknown', account_id: tx.account_id, pending: !!tx.pending };
+      if (tx.transferOverride !== 'transfer' && isExplicitSavings(tx)) {
+        const category = (tx.category === 'core_savings' || tx.category === 'goal_contrib') ? tx.category : 'core_savings';
+        rows.push({ ...base, kind: 'savings', bucket: 'savings', category, amount: Math.abs(tx.amount), oneOff: !!tx.oneOff });
+        continue;
+      }
       if (isTransfer(tx, det)) {
         // Money arriving in a savings/investment account from checking is a savings contribution.
         const acct = accountsById[tx.account_id];
-        if (tx.amount > 0 && acct && (acct.type === 'savings' || acct.type === 'investment') && tx.transferOverride !== 'not_transfer') {
+        if (tx.amount > 0 && acct && (acct.type === 'savings' || acct.type === 'investment') && tx.transferOverride !== 'not_transfer' && !partnerCountedAsSavings(tx)) {
           rows.push({ ...base, kind: 'savings', bucket: 'savings', category: tx.category || 'core_savings', amount: tx.amount, transfer: true, auto: det.ids.has(tx.id), reason: det.reasons[tx.id] });
-        } else if (tx.amount < 0 && isSavingsMove(tx, accountsById) && acct && acct.type !== 'checking' && acct.type !== 'credit') {
+        } else if (tx.amount < 0 && isSavingsMove(tx, accountsById) && acct && acct.type !== 'checking' && acct.type !== 'credit' && !partnerCountedAsSavings(tx)) {
           rows.push({ ...base, kind: 'savings', bucket: 'savings', category: tx.category || 'core_savings', amount: tx.amount, transfer: true });
         } else {
           rows.push({ ...base, kind: 'transfer', bucket: 'transfer', category: 'transfer', amount: tx.amount, auto: det.ids.has(tx.id), reason: det.reasons[tx.id], overridden: !!tx.transferOverride });
